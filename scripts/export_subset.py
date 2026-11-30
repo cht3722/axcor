@@ -107,6 +107,7 @@ CANNBOT_EXCLUDED_FILES = (
     "packages/kernel/kernel_tests/unit/driver/test_opencode_session.py",
     "packages/kernel/kernel_tests/unit/test_provider_delete.py",
     "packages/kernel/kernel_tests/unit/test_provider_validation.py",
+    "packages/kernel/kernel_tests/contract/test_doc_sync.py",  # 校验 scripts/ 生成的 docs/api-contract.md，两者都不随档
     "tests/test_workspace_scope_spike.py",
 )
 # 裁剪后按类别复扫的残留判定：unit/driver 不得有逐 runtime 深度单测、unit
