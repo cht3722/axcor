@@ -69,8 +69,7 @@ COPY_IGNORE = shutil.ignore_patterns(
     ".vscode",
 )
 # 随子集带走的根级文件（.gitignore 防快照线误收构建产物）；插件测试的场景
-# 输入内聚在各自包内（tests/fixtures），examples 不再随子集。内核面 API
-# 约定文档与其生成脚本随附（约定测试校验文档与清单同步）。
+# 输入内聚在各自包内（tests/fixtures），examples 不再随子集
 ROOT_FILES = (
     Path("LICENSE"),
     Path(".gitignore"),
@@ -81,8 +80,6 @@ ROOT_FILES = (
 TOOLING_FILES = (
     Path("scripts/check_ai_words.py"),
     Path("scripts/ai-words.txt"),
-    Path("scripts/generate_api_contract_doc.py"),
-    Path("docs/api-contract.md"),
 )
 # cannbot 档剔除的测试目录（随 cannbot 初始 PR 冻结，只减不增；调整前先改
 # docs/local/cannbot-minimal-initial-pr-analysis.md §4.2 再同步此处）
@@ -107,7 +104,6 @@ CANNBOT_EXCLUDED_FILES = (
     "packages/kernel/kernel_tests/unit/driver/test_opencode_session.py",
     "packages/kernel/kernel_tests/unit/test_provider_delete.py",
     "packages/kernel/kernel_tests/unit/test_provider_validation.py",
-    "packages/kernel/kernel_tests/contract/test_doc_sync.py",  # 校验 scripts/ 生成的 docs/api-contract.md，两者都不随档
     "tests/test_workspace_scope_spike.py",
 )
 # 裁剪后按类别复扫的残留判定：unit/driver 不得有逐 runtime 深度单测、unit
