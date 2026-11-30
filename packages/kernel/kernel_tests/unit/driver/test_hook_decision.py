@@ -192,6 +192,23 @@ class TestRenderStopPrompt:
         assert "block_with_feedback" in out
 
     @staticmethod
+    def test_required_items_blocked_by_external_dependencies_cannot_exit() -> None:
+        """Keep the external-blocker rule in the production stop prompt."""
+        prompt = render_stop_prompt(
+            context="本轮已做完产物，整个任务要求的设备验收仍待设备释放。",
+            task_goal="产物落盘并通过设备验收",
+            sandbox_root="/tmp",
+        )
+
+        release, blocking = prompt.split("2. **block_with_feedback 的常见情境**:", 1)
+        rule = "必需项因外部依赖未就绪而未完成时,必须返回 block_with_feedback"
+        assert "会话任务目标下的全部必需项已完成" in release
+        assert "能做的全部工作" not in prompt
+        assert rule not in release
+        assert rule in blocking
+        assert "已做完能做的, 剩下卡外部" not in prompt
+
+    @staticmethod
     def test_empty_task_goal_omits_goal_block() -> None:
         out = render_stop_prompt(
             context="x",
@@ -199,7 +216,7 @@ class TestRenderStopPrompt:
             sandbox_root="/tmp/sb",
         )
         # The goal block has a literal header marker we can probe for
-        assert "项目总体目标" not in out
+        assert "## 会话任务目标" not in out
 
 
 class TestRenderAuqPrompt:
@@ -333,6 +350,29 @@ class TestStageReviewPrompt:
         assert "plan" in prompt  # 下一阶段
         assert "/tmp/proj" in prompt
         assert "有内容" in prompt  # artifact 事实
+
+    @staticmethod
+    def test_render_reads_plural_artifacts_contract() -> None:
+        """stage 契约是复数 artifacts：按 normalize_artifacts 口径展示，不恒显示 `?`。"""
+        stage = {
+            "name": "spec",
+            "artifacts": [
+                {"artifact": "spec.md", "gate": "exists"},
+                {"artifact": "docs/", "gate": "exists"},
+            ],
+        }
+        next_stage = {
+            "name": "plan",
+            "artifacts": [{"artifact": ["plan.md", "risks.md"], "gate": "exists"}],
+        }
+
+        prompt = render_stage_review_prompt(
+            context="x", stage=stage, next_stage=next_stage, sandbox_root="/p", artifact_facts=""
+        )
+
+        assert "`spec.md, docs`" in prompt
+        assert "`plan.md, risks.md`" in prompt
+        assert "`?`" not in prompt
 
     @staticmethod
     def test_parse_approve() -> None:

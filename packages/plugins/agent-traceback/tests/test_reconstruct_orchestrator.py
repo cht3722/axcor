@@ -37,6 +37,7 @@ from workflow_controller.plugins.agent_traceback.session_reconstructor.db_reader
 )
 from workflow_controller.plugins.agent_traceback.session_reconstructor.orchestrator import (
     ReconstructOrchestrator,
+    _ImportLogger,
     _infer_origin_cwd,
 )
 
@@ -373,7 +374,7 @@ class TestImportSession:
         cannbot_db, source_db, target_cwd = _import_inputs(tmp_path, framework="claude-code-proxy")
         _orch, result = _run_import(tmp_path, source_db, cannbot_db, target_cwd)
         assert result["ok"], f"import failed: {result.get('error')}"
-        assert result["sdk_session_id"] == "ses_main_001"
+        assert result["native_session_id"] == "ses_main_001"
 
     @staticmethod
     def test_reconstructed_session_id_logged_in_metadata(tmp_path: Path):
@@ -386,11 +387,11 @@ class TestImportSession:
         sess = orch.pool.created[0]
         bt = sess.plugin_metadata.get("agent_traceback", {}).get("birth_traceback", {})
         assert bt.get("reconstructed_from") == str(cannbot_db)
-        assert bt.get("origin_sdk_session_id") == "ses_main_001"
+        assert bt.get("origin_native_session_id") == "ses_main_001"
         assert bt.get("fork_cwd") == str(target_cwd.resolve())
         assert bt.get("checkpoints") == 2
-        # session.sdk_session_id 设为原 sdk id（让 TracebackRunner 能查 opencode.db）
-        assert sess.sdk_session_id == "ses_main_001"
+        # session.native_session_id 设为原 sdk id（让 TracebackRunner 能查 opencode.db）
+        assert sess.native_session_id == "ses_main_001"
         # loop_status="yes"（已跑完态，不进运行队列）
         assert sess.loop_status == "yes"
 
@@ -846,3 +847,16 @@ class TestInferOriginCwd:
             self._file_tool_entry("/home/u/proj/src/b.py"),
         ]
         assert _infer_origin_cwd(tl) == ""
+
+
+def test_import_log_is_owner_only(tmp_path: Path):
+    """reconstruction.log 含重放命令摘要：创建即 0600，不留默认 umask 的可读窗口。"""
+    log_path = tmp_path / "reconstruct" / "reconstruction.log"
+    writer = _ImportLogger(log_path)
+    try:
+        writer.write("step 1")
+    finally:
+        writer.close()
+
+    assert log_path.stat().st_mode & 0o777 == 0o600
+    assert "step 1" in log_path.read_text(encoding="utf-8")

@@ -17,6 +17,7 @@ import logging
 import os
 import re
 from collections import deque
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
@@ -36,6 +37,8 @@ from workflow_controller.driver.codex_catalog import (
     validate_provider_catalog,
 )
 from workflow_controller.driver.codex_store import SubagentProgressMonitor
+from workflow_controller.driver.hooks import CodexHookConfigWriter
+from workflow_controller.hooks.server import HookServerStartupError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -81,6 +84,11 @@ _GATEWAY_RESPONSES_MODEL_UNSUPPORTED_ERROR = (
 )
 _AUTH_STATUS_RE = re.compile(r"\b(?:401|403)\b")
 _RATE_LIMIT_STATUS_RE = re.compile(r"\b429\b")
+_RATE_LIMIT_RESET_RE = re.compile(
+    r"\b(?:resets?|try again)\s+at\s+(\d{1,2}:\d{2})\b",
+    re.IGNORECASE,
+)
+_RATE_LIMIT_FALLBACK = timedelta(hours=5)
 GATE_TOOL_TIMEOUT_SECONDS = 24 * 60 * 60
 
 
@@ -203,12 +211,22 @@ def _codex_hook_invocation(
         return {}
     if not validator():
         raise ValueError("codex_cli hooks must stay managed")
-    server_url = hooks.file_change_hook_url if hooks else None
+    server_url = hooks.hook_server_base_url if hooks else None
     if not server_url:
         raise ValueError("codex_cli hooks require HookServer url")
+    _validate_hook_server_url(server_url)
     return {
         "WORKFLOW_CONTROLLER_HOOK_SERVER_URL": server_url,
     }
+
+
+def _validate_hook_server_url(
+    server_url: str,
+) -> None:
+    """校验 Codex hook URL 是带 host/port 的 HTTP URL。"""
+    parsed = urlsplit(server_url)
+    if parsed.scheme != "http" or not parsed.hostname or parsed.port is None:
+        raise ValueError("codex_cli hook URL must be an HTTP URL with host and port")
 
 
 def _validate_codex_run(
@@ -334,6 +352,19 @@ class CodexCLIDriver(CLIDriverBase):
         self._codex_bin: str = codex_bin
         self._command_prefix: list[str] = command_prefix or []
 
+    def refresh_hooks(
+        self,
+        project_dir: Path,
+        *,
+        hook_server_active: bool,
+        hook_server_host: str,
+        hook_server_port: int,
+    ) -> None:
+        """Refresh managed hooks and require a live Hook Server."""
+        if not hook_server_active:
+            raise HookServerStartupError("Codex CLI session requires an active Hook Server")
+        CodexHookConfigWriter().prepare(project_dir)
+
     @property
     def codex_bin(self) -> str:
         """本 driver 启动的 codex 可执行文件。"""
@@ -363,6 +394,31 @@ class CodexCLIDriver(CLIDriverBase):
     def permission_mode(self) -> str:
         """构造时给定的默认权限模式（沙箱模式）。"""
         return self._permission_mode
+
+    def query_for_evaluation(
+        self, prompt: str, *, model: str | None, env: dict[str, str]
+    ) -> AsyncIterator[Event]:
+        """Run a feedback evaluation in the read-only sandbox."""
+        return self.query(
+            prompt,
+            model=model or env.get("ANTHROPIC_MODEL", ""),
+            permission_mode="read-only",
+            env=env,
+        )
+
+    def query_for_worker_probe(
+        self, prompt: str, *, model: str, cwd: str, env: dict[str, str]
+    ) -> AsyncIterator[Event]:
+        """Probe in a read-only sandbox and let Codex finish writing its session."""
+        return self.query(
+            prompt,
+            model=model,
+            cwd=cwd,
+            allowed_tools=[],
+            disallowed_tools=[],
+            permission_mode="read-only",
+            env=env,
+        )
 
     @staticmethod
     async def _notify_subagent_starts(
@@ -951,7 +1007,7 @@ def _error_events(error: str, session_id: str, iteration: int) -> list[Event]:
     limit_signal = LimitSignal(
         kind=kind,
         scope=scope,
-        reset_at=None,
+        reset_at=(_resolve_codex_reset_at(error) if kind == "rejected" else None),
         utilization=None,
         source="codex_cli:error:text",
     )
@@ -969,6 +1025,27 @@ def _error_events(error: str, session_id: str, iteration: int) -> list[Event]:
             data={"error": error},
         ),
     ]
+
+
+def _resolve_codex_reset_at(error: str, *, now: datetime | None = None) -> datetime:
+    """Resolve a Codex rate-limit reset time, using a conservative fallback."""
+    current = now or datetime.now().astimezone()
+    match = _RATE_LIMIT_RESET_RE.search(error)
+    if match is None:
+        return current + _RATE_LIMIT_FALLBACK
+    try:
+        parsed = datetime.strptime(match.group(1), "%H:%M")
+        reset_at = current.replace(
+            hour=parsed.hour,
+            minute=parsed.minute,
+            second=0,
+            microsecond=0,
+        )
+    except ValueError:
+        return current + _RATE_LIMIT_FALLBACK
+    if reset_at <= current:
+        reset_at += timedelta(days=1)
+    return reset_at
 
 
 def _parse_turn_failed(data: dict[str, Any], session_id: str, iteration: int) -> list[Event]:

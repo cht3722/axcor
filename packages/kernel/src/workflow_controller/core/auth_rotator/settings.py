@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from workflow_controller.core.auth_rotator.persistence import write_private_file
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -41,6 +43,7 @@ class GlobalSettings:
       - model: str (optional, falls back to default_model)
       - base_url: str (optional, falls back to default_url)
       - runtime: str (optional, e.g. "opencode" — prefix-stripping rule for probes)
+      - custom_name: str (optional, globally unique display name; backfilled on load)
       - model_catalog_path: str (optional provider metadata; effective runtime decides usage)
       - provider_kind: str (optional, opencode 的 ai-sdk 包名；仅显式配置——探测值只存 auth_state.json)
     """
@@ -95,15 +98,15 @@ class GlobalSettings:
         )
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        """原子写 settings.conf（目录 0700 / 文件 0600）：明文 key 只对本机用户可读。"""
         data = {
             "api_keys": self.api_keys,
             "default_model": self.default_model,
             "default_url": self.default_url,
         }
-        path.write_text(
+        write_private_file(
+            path,
             yaml.dump(data, default_flow_style=False, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
         )
 
 
@@ -118,6 +121,8 @@ def _normalize_key_entry(item: dict[str, Any]) -> dict[str, str] | None:
         entry["base_url"] = str(item["base_url"]).strip()
     if item.get("runtime"):
         entry["runtime"] = str(item["runtime"]).strip()
+    if item.get("custom_name"):
+        entry["custom_name"] = str(item["custom_name"]).strip()
     if item.get("model_catalog_path"):
         entry["model_catalog_path"] = str(item["model_catalog_path"]).strip()
     # provider_kind（opencode 协议包）必须随条目保留：conf 里的

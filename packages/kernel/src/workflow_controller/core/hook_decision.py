@@ -34,6 +34,7 @@ from workflow_controller.core._stop_prompts import (
     _STOP_JUDGE_PROMPT,
     _WAIT_AND_RETRY_SECTION,
 )
+from workflow_controller.plugin.stages import artifacts_display
 
 if TYPE_CHECKING:
     from workflow_controller.core.question_payload import AskQuestion
@@ -57,14 +58,14 @@ class HookDecision:
     rationale: str = ""
 
 
-# Prompt templates. {task_goal_block} renders to "" or "\n## 项目总体目标\n...\n".
+# Prompt templates. {task_goal_block} renders to "" or "\n## 会话任务目标\n...\n".
 
 
 def render_task_goal_block(task_goal: str) -> str:
     cleaned = (task_goal or "").strip()
     if not cleaned:
         return ""
-    return f"\n## 项目总体目标\n{cleaned}\n"
+    return f"\n## 会话任务目标\n{cleaned}\n"
 
 
 def _format_auq_options(q: AskQuestion) -> list[str]:
@@ -216,17 +217,18 @@ def render_stage_review_prompt(
     """Render the per-stage review prompt (judges ONE stage, not the whole task).
 
     ``stage`` / ``next_stage`` are stage dicts from the project's ``stages:``
-    (name/artifact/description). ``artifact_facts`` is the caller-supplied disk
-    truth for the stage's declared artifact (see ``build_stage_artifact_facts``)。
-    Pure / filesystem-free for easy unit-testing.
+    (name/artifacts/description); artifact slots follow the plural
+    ``artifacts`` contract via ``artifacts_display``. ``artifact_facts`` is the
+    caller-supplied disk truth for the stage's declared artifacts (see
+    ``build_stage_artifact_facts``). Pure / filesystem-free for easy unit-testing.
     """
     return _STAGE_REVIEW_PROMPT.format(
         context=context,
         stage_name=stage.get("name", "?"),
-        stage_artifact=stage.get("artifact", "?"),
+        stage_artifact=artifacts_display(stage),
         stage_description=stage.get("description", "") or "(未声明)",
         next_name=next_stage.get("name", "?"),
-        next_artifact=next_stage.get("artifact", "?"),
+        next_artifact=artifacts_display(next_stage),
         sandbox_root=sandbox_root,
         artifact_facts=artifact_facts,
     )

@@ -8,7 +8,7 @@
 
 [project]
 name = "workflow-controller"
-version = "0.1.0"
+version = "0.2.2"
 description = "Workflow Controller 内核与内置插件的 uv workspace 仓"
 requires-python = ">=3.12"
 dependencies = [
@@ -80,6 +80,7 @@ testpaths = ["tests", "packages"]
 consider_namespace_packages = true
 norecursedirs = ["node_modules", "dist", "build", "*.egg-info"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "fixture-scope"
 markers = [
     "slow: marks tests as slow (deselect with -m 'not slow')",
     "integration: marks integration tests",

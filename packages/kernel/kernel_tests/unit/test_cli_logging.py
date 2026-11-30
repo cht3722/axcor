@@ -25,6 +25,7 @@ def test_cmd_run_reports_hook_startup_failure_as_json(tmp_path: Path, monkeypatc
     from workflow_controller.hooks.server import HookServer
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_HOOK_PORT", "18765")
     start = AsyncMock(side_effect=OSError("Address already in use"))
     monkeypatch.setattr(HookServer, "start", start)
 
@@ -37,6 +38,33 @@ def test_cmd_run_reports_hook_startup_failure_as_json(tmp_path: Path, monkeypatc
     assert "Address already in use" in events[-1]["msg"]
     assert result.stderr == ""
     start.assert_awaited_once()
+
+
+def test_cmd_run_shuts_down_inside_the_run_event_loop(tmp_path: Path, monkeypatch) -> None:
+    """run 与 shutdown 必须同一事件循环；shutdown 异常只留痕，不改退出码。"""
+    import asyncio
+
+    from workflow_controller.__main__ import cli
+    from workflow_controller.headless import HeadlessRunner
+
+    monkeypatch.chdir(tmp_path)
+    loops: list = []
+
+    async def fake_run(self) -> None:
+        loops.append(asyncio.get_running_loop())
+
+    async def fake_shutdown(self) -> None:
+        loops.append(asyncio.get_running_loop())
+        raise RuntimeError("loop-bound teardown failed")
+
+    monkeypatch.setattr(HeadlessRunner, "run", fake_run)
+    monkeypatch.setattr(HeadlessRunner, "shutdown", fake_shutdown)
+
+    result = CliRunner().invoke(cli, ["run", "--headless", "--settings-dir", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert len(loops) == 2 and loops[0] is loops[1]
+    assert "loop-bound teardown failed" in result.output
 
 
 def test_configure_logging_unblocks_disabled_logger(tmp_path: Path) -> None:

@@ -18,7 +18,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
-from workflow_controller.config.settings import AppConfig, SessionConfig, SessionReviewerConfig
+from workflow_controller.config.settings import (
+    DEFAULT_HOOK_SERVER_PORT,
+    AppConfig,
+    SessionConfig,
+    SessionReviewerConfig,
+)
 from workflow_controller.core._subagent import summarize_subagent_transcript
 from workflow_controller.core.auth_rotator import AuthRotator, build_default_rotator
 from workflow_controller.core.auth_rotator.detector import LimitDetector
@@ -131,13 +136,16 @@ class Orchestrator:
     _reviewer_mode: str
     _stop_block_counts: dict[str, int]
     _stop_block_limit: int
+    _hook_server_port_override: int | None
 
     def __init__(
         self,
         config: AppConfig,
         default_project_dir: Path | None = None,
+        hook_server_port_override: int | None = None,
     ) -> None:
         self.config = config
+        self._hook_server_port_override = hook_server_port_override
         _project_dir = (default_project_dir or Path(config.project_dir)).resolve()
         # 守护进程库锚点：一切 run/session 事件与账面（event_router 单库、
         # run_store 账面与 run 数据根）都锚这里，不随 config 漂移出两套真相；
@@ -167,6 +175,18 @@ class Orchestrator:
     def hook_server_active(self) -> bool:
         """hook server 是否在役（api 层健康快照等只读消费方用）。"""
         return self._hook_server is not None
+
+    @property
+    def effective_hook_server_port(self) -> int:
+        """运行期唯一 Hook Server 端口（CLI 或默认值）。"""
+        if self._hook_server_port_override is None:
+            return DEFAULT_HOOK_SERVER_PORT
+        return self._hook_server_port_override
+
+    @property
+    def hook_server_base_url(self) -> str:
+        """运行期唯一 Hook Server 基础 URL。"""
+        return f"http://{self.config.hook_server.host}:{self.effective_hook_server_port}"
 
     @property
     def default_project_dir(self) -> Path:
@@ -323,12 +343,25 @@ class Orchestrator:
             self._plugin_registry.load(self, self._hook_server)
             try:
                 await self._hook_server.start()
+                self._refresh_runtime_hooks(self.config.runtime, Path(self.config.project_dir))
             except Exception as exc:
-                host, port = self._hook_server.host, self._hook_server.port
+                hook_server = self._hook_server
+                host = hook_server.host
+                port = self.effective_hook_server_port
                 self._hook_server = None
+                try:
+                    await hook_server.stop_server()
+                except Exception as cleanup_exc:
+                    logger.warning(
+                        "Hook Server cleanup failed during startup rollback: %s",
+                        cleanup_exc,
+                    )
                 self._plugin_registry.unload_all()
                 await self.bus.stop()
-                message = f"Hook Server 无法绑定 {host}:{port}，Workflow Controller 启动失败。{exc}"
+                message = (
+                    f"Hook Server 启动或 Claude hooks 刷新失败（{host}:{port}），"
+                    f"Workflow Controller 启动失败。{exc}"
+                )
                 logger.error(message)
                 raise HookServerStartupError(message) from exc
 
@@ -366,7 +399,7 @@ class Orchestrator:
         )
         provider = self.auth_rotator.get_provider(replacement)
         session.config.provider_index = replacement
-        session.sdk_session_id = None
+        session.native_session_id = None
         if provider.model:
             session.config.model = provider.model
         await self.pool.persist(session)
@@ -461,7 +494,7 @@ class Orchestrator:
         self,
         config: SessionConfig,
         *,
-        resume_sdk_session_id: str | None = None,
+        resume_native_session_id: str | None = None,
         plugin_metadata: dict[str, dict[str, Any]] | None = None,
         start_action: str = "session_started",
         inherit_overlays_from: str | None = None,
@@ -497,14 +530,14 @@ class Orchestrator:
             self._overlays.transfer_session_overlays(session.id, inherit_overlays_from)
         # Set resume + plugin metadata BEFORE activation so the first query
         # resumes the seeded session.
-        self._preset_resume_session(session, resume_sdk_session_id, initial_current_iteration)
-        # 再次落库：sdk_session_id / _resume_next / current_iteration 在 create 之后才设。
+        self._preset_resume_session(session, resume_native_session_id, initial_current_iteration)
+        # 再次落库：native_session_id / _resume_next / current_iteration 在 create 之后才设。
         await self.pool.persist(session)
         await self._emit_session_auto_event(
             session.id,
             start_action,
             config,
-            resume_sdk_session_id or "",
+            resume_native_session_id or "",
         )
         return await self._activate_or_discard(session)
 
@@ -575,9 +608,11 @@ class Orchestrator:
 
     def schedule_retry(self, sid: str) -> int:
         """Flip session to WAITING_RETRY. Encapsulates the
-        ``_WAIT_RETRY_SECONDS`` constant + the 3 session mutations so they
-        don't leak into the reviewer interceptor. Returns the new
-        retry_count, or 0 if the session isn't in the pool (logs a warning).
+        ``_WAIT_RETRY_SECONDS`` constant + the 4 session mutations so they
+        don't leak into the reviewer interceptor. ``loop_hold`` 与 ``state``
+        同置：loop 的等待分支按 ``loop_hold`` 进入退避，SubagentTracker 按
+        ``state`` 精确唤醒。Returns the new retry_count, or 0 if the session
+        isn't in the pool (logs a warning).
         """
         session_obj = self.pool.get(sid)
         if session_obj is None:
@@ -587,6 +622,7 @@ class Orchestrator:
             )
             return 0
         session_obj.state = SessionState.WAITING_RETRY
+        session_obj.loop_hold = "waiting_retry"
         session_obj.retry_scheduled_at = time.monotonic() + _WAIT_RETRY_SECONDS
         session_obj.retry_count += 1
         return session_obj.retry_count
@@ -634,16 +670,16 @@ class Orchestrator:
             )
         return DriverHooks(
             session_id=mig_session_id,
+            hook_server_base_url=self.hook_server_base_url,
             on_pre_tool_use=self._handle_driver_pre_tool_use,
             on_post_tool_use=self._handle_driver_post_tool_use,
-            file_change_hook_url=(
-                f"http://{self.config.hook_server.host}:{self.config.hook_server.port}"
-            ),
+            file_change_hook_url=self.hook_server_base_url,
             file_changes_enabled=lambda: self.file_changes.has_subscribers,
             on_stop=lambda sid, data: self._decide_stop(
                 sid,
                 data.get("last_assistant_message", "") or "",
                 block_key=sid,
+                background_tasks=data.get("background_tasks"),
             ),
             on_subagent_start=self._subagents.on_start,
             on_subagent_progress=self._subagents.on_progress,
@@ -1061,10 +1097,21 @@ class Orchestrator:
     def generate_hook_config(self, project_dir: Path | None = None) -> None:
         """写入各 runtime 需要的本地 hook 配置。"""
         generator = HookConfigGenerator(
-            port=self.config.hook_server.port,
+            port=self.effective_hook_server_port,
             host=self.config.hook_server.host,
         )
         generator.write_settings((project_dir or Path.cwd()).resolve())
+
+    def _refresh_runtime_hooks(self, runtime: str | None, project_dir: Path) -> None:
+        """让具体 driver 准备自己的本地 hook 配置。"""
+        from workflow_controller.driver.factory import create_driver
+
+        create_driver(runtime or self.config.runtime).refresh_hooks(
+            project_dir,
+            hook_server_active=self.hook_server_active,
+            hook_server_host=self.config.hook_server.host,
+            hook_server_port=self.effective_hook_server_port,
+        )
 
     async def _restart_hook_server(self) -> None:
         """重载后重启 hook server：端口占用最多重试 3 次（间隔 0.3s）。"""
@@ -1090,7 +1137,7 @@ class Orchestrator:
     def _build_hook_server(self) -> HookServer:
         """按配置装配 HookServer（启动与 reload 重建共用同一组回调）。"""
         return HookServer(
-            port=self.config.hook_server.port,
+            port=self.effective_hook_server_port,
             host=self.config.hook_server.host,
             on_event=HookPayloadAdapter(self.bus),
             on_stop_request=self._handle_stop_request,
@@ -1162,6 +1209,7 @@ class Orchestrator:
         # global provider/reviewer changes cannot affect this session later.
         await self._ensure_session_snapshots(session)
         await self._validate_session_provider_bindings(session)
+        self._refresh_runtime_hooks(session.config.runtime, Path(session.config.cwd))
         # 状态迁移事件接线：钩子随激活安装，session 终身有效（去激活后仍可发射）
         session.set_state_change_hook(self._schedule_session_state_event)
         session.set_outcome_emitter(self._emit_session_outcome_event)
@@ -1341,6 +1389,7 @@ class Orchestrator:
                 timeout_seconds=rc.timeout_seconds,
                 thinking_mode=rc.thinking_mode,
                 thinking_budget_tokens=rc.thinking_budget_tokens,
+                max_tokens=rc.max_tokens,
                 task_goal=str((session.config.criteria or {}).get("task_goal") or rc.task_goal),
             )
             changed = True
@@ -1505,7 +1554,7 @@ class Orchestrator:
             await self.pool.persist(session)
             return True
         session.config.provider_index = replacement
-        session.sdk_session_id = None
+        session.native_session_id = None
         provider = rotator.get_provider(replacement)
         if provider.model:
             session.config.model = provider.model
@@ -1625,7 +1674,12 @@ class Orchestrator:
                 session_id,
             )
             return None
-        return await self._decide_stop(mig_session_id, final_text, block_key=session_id)
+        return await self._decide_stop(
+            mig_session_id,
+            final_text,
+            block_key=session_id,
+            background_tasks=data.get("background_tasks"),
+        )
 
     async def _decide_stop(
         self,
@@ -1633,6 +1687,7 @@ class Orchestrator:
         final_text: str,
         *,
         block_key: str,
+        background_tasks: object = None,
     ) -> dict[str, Any] | None:
         """Reviewer decision for a stop hook. Driver-agnostic.
 
@@ -1671,6 +1726,7 @@ class Orchestrator:
             final_text,
             block_key,
             session_obj.config.role if session_obj else "worker",
+            background_tasks=background_tasks,
         )
         stop_result = await self.bus.emit(stop_event)
         if stop_result is not None:
@@ -2064,7 +2120,7 @@ class Orchestrator:
         if self.pool.get(native_or_workflow_controller_id) is not None:
             return native_or_workflow_controller_id
         for session in self.pool.list_sessions():
-            if session.sdk_session_id == native_or_workflow_controller_id:
+            if session.native_session_id == native_or_workflow_controller_id:
                 self._cli_to_workflow_controller_session[native_or_workflow_controller_id] = (
                     session.id
                 )
@@ -2186,12 +2242,12 @@ class Orchestrator:
         session = self.pool.get(event.session_id)
         # ITERATION_START（cli 的 init / sdk 的 task_started / opencode 的
         # id_ready ）首次带 session id 时存下，供 pause→resume 续 session 用。
-        if session and not session.sdk_session_id:
-            session.sdk_session_id = cli_id
+        if session and not session.native_session_id:
+            session.native_session_id = cli_id
             # Persist immediately so it survives restarts
             await self.pool.persist(session)
             logger.info(
-                "Captured sdk_session_id %s for session %s", cli_id[:12], event.session_id[:12]
+                "Captured native_session_id %s for session %s", cli_id[:12], event.session_id[:12]
             )
         # native id 记账（hook 路由权威源）：每次绑定都重记，最新持有唯一。
         # 列先落、映射随后——列是重启后的唯一权威源，换绑两段间崩溃不会
@@ -2216,7 +2272,7 @@ class Orchestrator:
         # 反向注入：让 pool._persist_session 能调到 event_router.store_session
         # 落盘到 events.db 的 sessions 表。漏调这条会导致 _persist_session 一直
         # return None（_event_router is None），events.db sessions 表没人写，
-        # 进程被 kill 时丢 sdk_session_id / result 等关键状态。
+        # 进程被 kill 时丢 native_session_id / result 等关键状态。
         self.pool.set_event_router(self.event_router)
         # session 创建入口接线：一切创建路径（含 import/重建旁路）都过此生成归属
         self.pool.set_affiliation_hook(self._on_pool_session_created)
@@ -2289,11 +2345,11 @@ class Orchestrator:
         session_id: str,
         action: str,
         config: SessionConfig,
-        resume_sdk_session_id: str,
+        resume_native_session_id: str,
     ) -> None:
         """session 出生审计事件（start_action 与 resume 标识参数化）。"""
         await self.event_router.store(
-            _build_session_auto_event(session_id, action, config, resume_sdk_session_id)
+            _build_session_auto_event(session_id, action, config, resume_native_session_id)
         )
 
     async def _await_loop_task_registration(

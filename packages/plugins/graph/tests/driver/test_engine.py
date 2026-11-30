@@ -1338,12 +1338,20 @@ class TestAgentNode:
         actions = decide(driver2, sessions=(member("s9", "idle", "user_pause"),))
         restart = first(actions, RestartSession)
         assert restart.context_override == "node=w"
-        decide(
-            driver2,
-            [activation("s9", restart.context_override)],
-        )
+        # 复用的活动先切到出生等待相：出生回执才会挂定时器（否则节点永不超时）
+        reactivated = decide(driver2, [activation("s9", restart.context_override)])
+        assert first(reactivated, ArmTimer)
         actions = decide(driver2, [outcome("s9", "completed")])
         assert first(actions, FinishRun).outcome.value == "completed"
+
+        # 同一分支的出生失败回执按执行侧收口，不静默丢弃
+        driver3 = build_driver(tmp_path, [agent_node("w", acceptance={"enabled": False})])
+        driver3.state.set_node_status("w", "running", session_id="s9")
+        driver3.on_control(_resumed_control())
+        decide(driver3, sessions=(member("s9", "idle", "user_pause"),))
+        failed = decide(driver3, [activation("s9", "node=w", ok=False, error="boom")])
+        assert first(failed, FinishRun).outcome.value == "failed"
+        assert node_status(driver3, "w") == "failed"
 
     @staticmethod
     def test_group_resume_keeps_inflight_birth_for_stuck_receipt(tmp_path):
@@ -1963,6 +1971,7 @@ class TestFinishAndSnapshot:
                 "reviewer_enabled": True,
                 "reviewer_thinking_enabled": legacy_enabled,
                 "reviewer_thinking_budget_tokens": 4096,
+                "reviewer_max_tokens": 8192,
             }
         )
         action = first(decide(driver), StartSession)
@@ -1970,6 +1979,20 @@ class TestFinishAndSnapshot:
         assert profile["thinking_enabled"] is legacy_enabled
         assert SessionReviewerConfig(**profile).thinking_mode == expected_mode
         assert profile["thinking_budget_tokens"] == 4096
+        assert profile["max_tokens"] == 8192
+
+    @staticmethod
+    def test_low_reviewer_max_tokens_enters_member_profile(tmp_path):
+        driver = build_driver(tmp_path, [agent_node("a", acceptance={"enabled": False})])
+        driver.apply_runtime_config(
+            {
+                "reviewer_enabled": True,
+                "reviewer_max_tokens": 512,
+            }
+        )
+        action = first(decide(driver), StartSession)
+        profile = json.loads(action.spec.reviewer_profile)
+        assert SessionReviewerConfig(**profile).max_tokens == 512
 
     @staticmethod
     def test_update_model_without_model_pinned_keeps_pin(tmp_path):

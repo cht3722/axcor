@@ -77,8 +77,9 @@ async def test_sdk_stop_hook_forwards_last_assistant_text(monkeypatch):
     sdk_hooks = getattr(d, "_build_sdk_hooks")(hooks)
 
     cb = sdk_hooks["Stop"][0].hooks[0]
-    out = await cb({}, None, None)
+    out = await cb({"background_tasks": [{"id": "task-1", "type": "shell"}]}, None, None)
     assert captured["data"]["last_assistant_message"] == "done analysis"
+    assert captured["data"]["background_tasks"] == [{"id": "task-1", "type": "shell"}]
     assert out["decision"] == "block"
 
 
@@ -124,14 +125,24 @@ async def test_make_driver_hooks_stop_passes_final_text(tmp_path, monkeypatch):
     orch = Orchestrator.create_default(config_dir=tmp_path)
     seen: dict = {}
 
-    async def fake_decide_stop(mig_id, final_text, *, block_key):
-        seen.update(mig_id=mig_id, final_text=final_text, block_key=block_key)
+    async def fake_decide_stop(mig_id, final_text, *, block_key, background_tasks):
+        seen.update(
+            mig_id=mig_id,
+            final_text=final_text,
+            block_key=block_key,
+            background_tasks=background_tasks,
+        )
         return None
 
     monkeypatch.setattr(orch, "_decide_stop", fake_decide_stop)
     dh = orch.make_driver_hooks("mig-9")
-    await dh.on_stop("mig-9", {"last_assistant_message": "spec done"})
-    assert seen == {"mig_id": "mig-9", "final_text": "spec done", "block_key": "mig-9"}
+    await dh.on_stop("mig-9", {"last_assistant_message": "spec done", "background_tasks": []})
+    assert seen == {
+        "mig_id": "mig-9",
+        "final_text": "spec done",
+        "block_key": "mig-9",
+        "background_tasks": [],
+    }
 
 
 # ── subagent hooks: SDK adapter registers + forwards ──
@@ -387,6 +398,25 @@ async def test_subagent_stop_no_wake_when_in_flight_remain(tmp_path, monkeypatch
 
     await getattr(orch, "_subagents").on_stop("mig-9", {"agent_id": "a1"})  # a2 still in flight
     engine.wake_retry.assert_not_called()
+
+
+def test_schedule_retry_sets_loop_hold_for_loop_wait(tmp_path, monkeypatch):
+    """schedule_retry 同时置 state 与 loop_hold——loop 等待分支与 SubagentTracker 唤醒口径一致。"""
+    from types import SimpleNamespace
+
+    from workflow_controller.core.orchestrator import Orchestrator
+    from workflow_controller.session.session import SessionState
+
+    orch = Orchestrator.create_default(config_dir=tmp_path)
+    session = SimpleNamespace(state=None, loop_hold=None, retry_scheduled_at=None, retry_count=0)
+    monkeypatch.setattr(orch.pool, "get", lambda sid: session)
+
+    count = orch.schedule_retry("mig-9")
+
+    assert count == 1
+    assert session.state is SessionState.WAITING_RETRY
+    assert session.loop_hold == "waiting_retry"
+    assert session.retry_scheduled_at is not None
 
 
 # ── Phase 3: transcript summary + SUBAGENT_STOP event emission ──

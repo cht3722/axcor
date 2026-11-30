@@ -75,7 +75,7 @@ SESSIONS_DDL = """
         stop_reason TEXT,
         loop_hold TEXT,
         config_json TEXT NOT NULL,
-        sdk_session_id TEXT,
+        native_session_id TEXT,
         created_at TEXT NOT NULL,
         last_activity TEXT NOT NULL,
         current_iteration INTEGER DEFAULT 0,
@@ -95,6 +95,35 @@ _EVENT_COLS = "uuid, run_id, context, session_id, iteration, timestamp, event_ty
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def ensure_sessions_table(conn: sqlite3.Connection) -> None:
+    """初始化会话列表，并在调用方的写事务内迁移旧列。"""
+    conn.execute(SESSIONS_DDL)
+    if "sdk_session_id" in _table_columns(conn, "sessions"):
+        conn.execute("ALTER TABLE sessions RENAME COLUMN sdk_session_id TO native_session_id")
+
+
+def upsert_session_roster(conn: sqlite3.Connection, fields: dict[str, Any]) -> None:
+    """按传入列 UPSERT 名册行（调用方事务内）：先 UPDATE、无行才 INSERT。
+
+    不用 INSERT OR REPLACE / ON CONFLICT DO UPDATE：REPLACE 是整行重置，
+    而 SQLite 在 DO UPDATE 生效前就按 INSERT 值检查 NOT NULL——部分字段的
+    写入要么清掉未传入列，要么直接违反约束。
+    """
+    cols = [c for c in fields if c != "id"]
+    if not cols:
+        return
+    updated = conn.execute(
+        f"UPDATE sessions SET {', '.join(f'{c} = ?' for c in cols)} WHERE id = ?",
+        [fields[c] for c in cols] + [fields["id"]],
+    )
+    if updated.rowcount == 0:
+        names = ", ".join(fields)
+        conn.execute(
+            f"INSERT INTO sessions ({names}) VALUES ({', '.join('?' for _ in fields)})",
+            list(fields.values()),
+        )
 
 
 def _create_eval_tables(conn: sqlite3.Connection) -> None:
@@ -360,12 +389,17 @@ class EventStore:
             ).fetchone()
         return self._row_to_event(row) if row is not None else None
 
-    def get_events_since_sync(self, last_id: int) -> tuple[int, list[Event]]:
+    def get_events_since_sync(
+        self, last_id: int, limit: int | None = None
+    ) -> tuple[int, list[Event]]:
+        """``id > last_id`` 的增量读；limit 为正时按批读，返回批内最大 id 作下一游标。"""
+        sql = f"SELECT id, {_EVENT_COLS} FROM events WHERE id > ? ORDER BY id"
+        params: tuple[int, ...] = (last_id,)
+        if limit is not None and limit > 0:
+            sql += " LIMIT ?"
+            params = (last_id, limit)
         with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT id, {_EVENT_COLS} FROM events WHERE id > ? ORDER BY id",
-                (last_id,),
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         if not rows:
             return last_id, []
         new_max = rows[-1][0]
@@ -406,12 +440,16 @@ class EventStore:
             )
         return [self._row_to_event(row) for row in rows]
 
-    def get_all_events_sync(self) -> list[Event]:
+    def get_recent_sync(self, limit: int) -> list[Event]:
+        """全库最近 limit 条（按 id 升序）；limit 非正返回空，不读全表。"""
+        if limit <= 0:
+            return []
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT {_EVENT_COLS} FROM events ORDER BY id",
+                f"SELECT {_EVENT_COLS} FROM events ORDER BY id DESC LIMIT ?",
+                (limit,),
             ).fetchall()
-        return [self._row_to_event(row) for row in rows]
+        return [self._row_to_event(row) for row in reversed(rows)]
 
     def get_usage_events_sync(self) -> list[Event]:
         with self._connect() as conn:
@@ -498,7 +536,7 @@ class EventStore:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT id, name, role, state, loop_status, stop_reason, loop_hold, "
-                "config_json, sdk_session_id, created_at, last_activity, "
+                "config_json, native_session_id, created_at, last_activity, "
                 "current_iteration, birth_handoff_doc, result, last_error, "
                 "plugin_metadata, final_loop_status, "
                 "last_stop_reason, retry_count FROM sessions ORDER BY created_at"
@@ -514,7 +552,7 @@ class EventStore:
                 "stop_reason": r["stop_reason"],
                 "loop_hold": r["loop_hold"],
                 "config_json": r["config_json"],
-                "sdk_session_id": r["sdk_session_id"],
+                "native_session_id": r["native_session_id"],
                 "created_at": r["created_at"],
                 "last_activity": r["last_activity"],
                 "current_iteration": r["current_iteration"],
@@ -643,7 +681,8 @@ class EventStore:
             conn.execute(RUN_EVENTS_DDL)
             conn.execute(IDX_RUN_EVENTS_DDL)
             _create_eval_tables(conn)
-            conn.execute(SESSIONS_DDL)
+            conn.execute("BEGIN IMMEDIATE")
+            ensure_sessions_table(conn)
             _create_handoff_tables(conn)
             # 旧 graph 插件的遗留表：零存量无导出义务，建库时幂等 DROP
             conn.execute("DROP TABLE IF EXISTS graphs")
@@ -856,7 +895,7 @@ class EventStore:
             "stop_reason": row["stop_reason"],
             "loop_hold": row["loop_hold"],
             "config_json": row["config_json"],
-            "sdk_session_id": row["sdk_session_id"],
+            "native_session_id": row["native_session_id"],
             "created_at": row["created_at"],
             "last_activity": row["last_activity"],
             "current_iteration": row["current_iteration"],
@@ -879,12 +918,7 @@ class EventStore:
 
     def _upsert_roster_locked(self, fields: dict) -> None:
         with self._lock, self._connect_write() as conn:
-            cols = list(fields)
-            conn.execute(
-                f"INSERT OR REPLACE INTO sessions ({', '.join(cols)})"
-                f" VALUES ({', '.join('?' for _ in cols)})",
-                [fields[c] for c in cols],
-            )
+            upsert_session_roster(conn, fields)
 
     def _update_roster_state_locked(
         self,

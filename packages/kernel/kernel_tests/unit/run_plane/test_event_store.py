@@ -9,14 +9,49 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 import pytest
 
+from workflow_controller.core.runs import RunStore
 from workflow_controller.session.events import Event, EventType
+from workflow_controller.store.event_store import EventStore
 
 if TYPE_CHECKING:
-    from workflow_controller.store.event_store import EventStore
+    from pathlib import Path
+
+
+@pytest.mark.parametrize("run_store_first", [False, True], ids=["event-store", "run-store"])
+async def test_legacy_session_id_is_preserved_on_startup(
+    tmp_path: Path, run_store_first: bool
+) -> None:
+    """两个存储入口均可原地升级已有会话记录。"""
+    db_path = tmp_path / "events.db"
+    runs = RunStore(db_path)
+    await runs.list_runs()
+    runs.close()
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("ALTER TABLE sessions RENAME COLUMN native_session_id TO sdk_session_id")
+        conn.execute(
+            "INSERT INTO sessions (id, name, config_json, sdk_session_id, created_at, last_activity)"
+            " VALUES ('s1', 'worker', '{}', 'runtime-1', datetime('now'), datetime('now'))"
+        )
+
+    if run_store_first:
+        runs = RunStore(db_path)
+        await runs.list_runs()
+        runs.close()
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute("SELECT native_session_id FROM sessions").fetchone() == (
+                "runtime-1",
+            )
+
+    store = EventStore(db_path)
+    session = store.get_session_sync("s1")
+    assert session is not None
+    assert session["native_session_id"] == "runtime-1"
+    assert store.list_sessions_sync()[0]["native_session_id"] == "runtime-1"
 
 
 def _make_event(session_id: str = "s1", iteration: int = 0) -> Event:
@@ -37,6 +72,27 @@ async def test_get_events_since_zero_returns_all(tmp_store: EventStore) -> None:
 
     assert new_id > 0
     assert len(events) == 3
+
+
+@pytest.mark.asyncio
+async def test_partial_roster_upsert_keeps_unlisted_columns(tmp_store: EventStore) -> None:
+    """名册 UPSERT 只更新传入列：部分字段写入不得把 last_stop_reason 等清回默认值。"""
+    await tmp_store.upsert_roster(
+        {
+            "id": "s1",
+            "name": "worker",
+            "config_json": "{}",
+            "created_at": "2026-01-01T00:00:00",
+            "last_activity": "2026-01-01T00:00:00",
+            "last_stop_reason": "auth_switch",
+        }
+    )
+    await tmp_store.upsert_roster({"id": "s1", "state": "stopped"})
+
+    row = tmp_store.get_session_sync("s1")
+    assert row is not None
+    assert row["last_stop_reason"] == "auth_switch"
+    assert row["state"] == "stopped"
 
 
 @pytest.mark.asyncio
@@ -67,6 +123,31 @@ async def test_get_events_since_no_new_returns_empty(tmp_store: EventStore) -> N
 
     assert next_id == max_id
     assert events == []
+
+
+@pytest.mark.asyncio
+async def test_get_events_since_sync_limit_batches_by_high_watermark(tmp_store: EventStore) -> None:
+    """limit 分批：批内最大 id 作下一游标，不把游标之后的全部事件一次读入。"""
+    for _ in range(5):
+        await tmp_store.store(_make_event())
+
+    new_id, events = tmp_store.get_events_since_sync(0, limit=2)
+    assert len(events) == 2
+    new_id, events = tmp_store.get_events_since_sync(new_id, limit=2)
+    assert len(events) == 2
+    new_id, events = tmp_store.get_events_since_sync(new_id, limit=2)
+    assert len(events) == 1
+    assert tmp_store.get_events_since_sync(new_id, limit=2) == (new_id, [])
+
+
+@pytest.mark.asyncio
+async def test_get_recent_sync_returns_bounded_tail_ascending(tmp_store: EventStore) -> None:
+    """全库最近 N 条按 id 升序返回尾部；limit 非正返回空。"""
+    for i in range(5):
+        await tmp_store.store(_make_event(iteration=i))
+
+    assert [e.iteration for e in tmp_store.get_recent_sync(2)] == [3, 4]
+    assert tmp_store.get_recent_sync(0) == []
 
 
 async def test_recent_and_replay_queries_return_only_bounded_tail(tmp_store: EventStore) -> None:

@@ -15,7 +15,7 @@
 阻塞型钩子 ``on_subagent_start`` 在 driver hook 调用栈内 ``await``，worker 被管道背压
 暂停，保证文件态冻结在 subagent start 前（设计 §3.8）。
 
-config.yaml 承载配置（snapshot_dir/ignore/max_checkpoints/snapshot_timeout_seconds/
+config.yaml 承载配置（snapshot_dir/ignore/snapshot_timeout_seconds/
 snapshot_git_state/snapshot_git_state_max_mb），进 PluginConfig.extra。插件加载即启用，
 enabled 由 config.yaml 控制。
 """
@@ -285,7 +285,7 @@ class AgentTracebackPlugin(Plugin):
         session = self._services.find_session(session_id)
         if session is not None:
             config = session.config
-            sdk_session_id = session.sdk_session_id or ""
+            native_session_id = session.native_session_id or ""
             cwd = config.cwd
             runtime = config.runtime
             config_dir = (config.env_overrides or {}).get("CLAUDE_CONFIG_DIR")
@@ -297,13 +297,13 @@ class AgentTracebackPlugin(Plugin):
                 config = json.loads(row.get("config_json") or "{}")
             except (TypeError, ValueError):
                 config = {}
-            sdk_session_id = row.get("sdk_session_id") or ""
+            native_session_id = row.get("native_session_id") or ""
             cwd = config.get("cwd") or ""
             runtime = config.get("runtime")
             config_dir = (config.get("env_overrides") or {}).get("CLAUDE_CONFIG_DIR")
         return await asyncio.to_thread(
             detect_replay_runtime,
-            sdk_session_id=sdk_session_id,
+            native_session_id=native_session_id,
             cwd=cwd,
             configured_runtime=runtime,
             default_runtime=self._services.default_runtime() or "claude_sdk",
@@ -677,7 +677,6 @@ class AgentTracebackPlugin(Plugin):
                 ignore_patterns=ignore,
                 snapshot_timeout_seconds=float(self._cfg("snapshot_timeout_seconds", 2.0)),
                 enabled=True,  # _is_enabled() is the gatekeeper
-                max_checkpoints=int(self._cfg("max_checkpoints", 200)),
                 snapshot_git_state=bool(self._cfg("snapshot_git_state", True)),
                 snapshot_git_state_max_mb=int(self._cfg("snapshot_git_state_max_mb", 200)),
             )
