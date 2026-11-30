@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 import sys
@@ -116,6 +117,15 @@ DEEP_TEST_PREFIXES = ("test_claude", "test_codex", "test_opencode")
 # docs/local/cannbot-minimal-initial-pr-analysis.md 再同步此处）
 CANNBOT_GITIGNORE_STRIPPED = ("# 本地文档", "docs/local/")
 CANNBOT_PYPROJECT_STRIPPED = ('"examples/**" = ["B009", "B010"]',)
+# cannbot 档剔除的包内开发者指南：含退役名称与上游内部路径，不进公开模块
+# （缺席即失败，防上游搬移后静默漏剔）
+CANNBOT_EXCLUDED_DOCS = (
+    "packages/plugins/agent-traceback/agent-traceback-plugin.md",
+    "packages/plugins/graph/graph-runner.md",
+    "packages/plugins/graph/pause-resume.md",
+)
+# 退役名称：cannbot 模块内字面零命中（大小写不敏感）
+_RETIRED_NAME_RE = re.compile(rb"opsbot|cannbay", re.IGNORECASE)
 
 
 class ExportError(Exception):
@@ -145,8 +155,8 @@ def copy_subset(target: Path, members: list[str], profile: str | None) -> None:
 
 
 def apply_cannbot_profile(target: Path) -> None:
-    """按冻结清单剔除 cannbot 档不含的测试内容与死配置行，并做互锁校验。"""
-    for relative in (*CANNBOT_EXCLUDED_DIRS, *CANNBOT_EXCLUDED_FILES):
+    """按冻结清单剔除 cannbot 档不含的测试内容、开发者指南与死配置行，并做互锁校验。"""
+    for relative in (*CANNBOT_EXCLUDED_DIRS, *CANNBOT_EXCLUDED_FILES, *CANNBOT_EXCLUDED_DOCS):
         path = target / relative
         if not path.exists():
             raise ExportError(f"裁剪清单路径在子集中缺席（根树漂移，须先同步冻结清单）：{relative}")
@@ -192,14 +202,21 @@ def _validate_cannbot_trim(target: Path) -> None:
 
 
 def validate_cannbot_naming(target: Path) -> None:
-    """命名互锁：cannbot 只认可 workflow-controller 名字，全树零上游内部仓名命中。"""
-    offenders = [
-        path.relative_to(target).as_posix()
-        for path in sorted(target.rglob("*"))
-        if path.is_file() and b"axcor" in path.read_bytes()
-    ]
-    if offenders:
-        raise ExportError(f"子集含上游内部仓名（cannbot 档不允许）：{offenders}")
+    """命名互锁：cannbot 只认可 workflow-controller 名字，全树零上游内部仓名与退役名命中。"""
+    internal = []
+    retired = []
+    for path in sorted(target.rglob("*")):
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        if b"axcor" in data:
+            internal.append(path.relative_to(target).as_posix())
+        if _RETIRED_NAME_RE.search(data):
+            retired.append(path.relative_to(target).as_posix())
+    if internal:
+        raise ExportError(f"子集含上游内部仓名（cannbot 档不允许）：{internal}")
+    if retired:
+        raise ExportError(f"子集含退役名称（cannbot 档不允许）：{retired}")
 
 
 def trim_pyproject(target: Path, members: list[str], profile: str | None) -> None:

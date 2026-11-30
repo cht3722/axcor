@@ -50,6 +50,10 @@ def _build_subset_tree(root: Path) -> None:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("x\n", encoding="utf-8")
+    for relative in export_subset.CANNBOT_EXCLUDED_DOCS:
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# guide\n", encoding="utf-8")
     for relative in KEPT_PATHS:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,7 +75,11 @@ def test_cannbot_trim_removes_frozen_paths_and_keeps_neighbors(tmp_path: Path) -
 
     export_subset.apply_cannbot_profile(tmp_path)
 
-    trimmed = (*export_subset.CANNBOT_EXCLUDED_DIRS, *export_subset.CANNBOT_EXCLUDED_FILES)
+    trimmed = (
+        *export_subset.CANNBOT_EXCLUDED_DIRS,
+        *export_subset.CANNBOT_EXCLUDED_FILES,
+        *export_subset.CANNBOT_EXCLUDED_DOCS,
+    )
     assert not any((tmp_path / relative).exists() for relative in trimmed)
     assert all((tmp_path / relative).is_file() for relative in KEPT_PATHS)
 
@@ -108,6 +116,25 @@ def test_cannbot_trim_fails_when_frozen_path_missing(tmp_path: Path) -> None:
 
     with pytest.raises(export_subset.ExportError, match="缺席"):
         export_subset.apply_cannbot_profile(tmp_path)
+
+
+def test_cannbot_trim_fails_when_developer_guide_missing(tmp_path: Path) -> None:
+    """包内指南在上游搬移后必须同步清单，不得静默漏剔。"""
+    _build_subset_tree(tmp_path)
+    (tmp_path / export_subset.CANNBOT_EXCLUDED_DOCS[0]).unlink()
+
+    with pytest.raises(export_subset.ExportError, match="缺席"):
+        export_subset.apply_cannbot_profile(tmp_path)
+
+
+def test_cannbot_naming_rejects_retired_names(tmp_path: Path) -> None:
+    """退役名称大小写不敏感零命中。"""
+    _build_subset_tree(tmp_path)
+    leak = tmp_path / "packages/kernel/kernel_tests/unit/test_leak.py"
+    leak.write_text('LEGACY = ".opsbot/snapshots"\n', encoding="utf-8")
+
+    with pytest.raises(export_subset.ExportError, match="退役名称"):
+        export_subset.validate_cannbot_naming(tmp_path)
 
 
 def test_cannbot_naming_rejects_internal_repo_name(tmp_path: Path) -> None:
