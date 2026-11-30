@@ -68,7 +68,8 @@ COPY_IGNORE = shutil.ignore_patterns(
     ".vscode",
 )
 # 随子集带走的根级文件（.gitignore 防快照线误收构建产物）；插件测试的场景
-# 输入内聚在各自包内（tests/fixtures），examples 不再随子集
+# 输入内聚在各自包内（tests/fixtures），examples 不再随子集。内核面 API
+# 约定文档与其生成脚本随附（约定测试校验文档与清单同步）。
 ROOT_FILES = (
     Path("LICENSE"),
     Path(".gitignore"),
@@ -79,6 +80,8 @@ ROOT_FILES = (
 TOOLING_FILES = (
     Path("scripts/check_ai_words.py"),
     Path("scripts/ai-words.txt"),
+    Path("scripts/generate_api_contract_doc.py"),
+    Path("docs/api-contract.md"),
 )
 # cannbot 档剔除的测试目录（随 cannbot 初始 PR 冻结，只减不增；调整前先改
 # docs/local/cannbot-minimal-initial-pr-analysis.md §4.2 再同步此处）

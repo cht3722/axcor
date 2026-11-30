@@ -31,13 +31,19 @@ from workflow_controller.core.auth_rotator import (
     ValidationStatus,
 )
 from workflow_controller.driver.anthropic_http import AnthropicHttpClient, HttpResult
+from workflow_controller.driver.codex_cli import CodexCLIDriver
+from workflow_controller.driver.protocol import Driver
 from workflow_controller.session.events import Event, EventType
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-class _ProbeDriver:
+class _ProbeDriver(Driver):
+    """Record the default probe query and its cleanup."""
+
+    is_running = False
+
     def __init__(self, captured: dict, event_type: EventType = EventType.STEP_FINISH) -> None:
         self.captured = captured
         self.event_type = event_type
@@ -73,8 +79,11 @@ class _NoTerminalDriver(_ProbeDriver):
             yield
 
 
-class _CodexProbeDriver:
+class _CodexProbeDriver(CodexCLIDriver):
+    """Record the Codex probe query and its cleanup."""
+
     def __init__(self, captured: dict) -> None:
+        super().__init__()
         self.captured = captured
 
     async def query(self, prompt: str, **kwargs):
@@ -248,17 +257,15 @@ async def test_candidate_probe_uses_selected_real_driver_path(
 
 
 @pytest.mark.asyncio
-async def test_worker_probe_disables_claude_workspace_trust_pre_write(
+async def test_claude_worker_probe_uses_probe_driver(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """claude_cli worker 探测的 cwd 是内部 scratch 临时目录而非用户选定的
-    workspace：query 显式关闭信任预写，避免每次校验把临时目录条目累积
-    写进用户全局 Claude 配置（探测后目录即删，条目永久残留）。
-    """
+    """Claude worker 探测在构造驱动时指定探测用途，查询使用公共接口。"""
     captured: dict = {}
 
-    def fake_create(runtime, **_kwargs):
+    def fake_create(runtime, *, for_provider_probe=False):
+        captured["creation"] = (runtime, for_provider_probe)
         return _ProbeDriver(captured)
 
     monkeypatch.setattr("workflow_controller.driver.factory.create_driver", fake_create)
@@ -270,7 +277,31 @@ async def test_worker_probe_disables_claude_workspace_trust_pre_write(
     )
 
     assert result["success"] is True
-    assert captured["query"]["pre_trust"] is False
+    assert captured["creation"] == ("claude_cli", True)
+    assert "pre_trust" not in captured["query"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", [EventType.ASSISTANT_MESSAGE, EventType.STEP_FINISH])
+async def test_single_turn_worker_probe_stops_after_first_success(
+    tmp_path: Path,
+    event_type: EventType,
+) -> None:
+    """成功响应到达后，默认探测不再读取后续事件。"""
+
+    class ProbeDriver(_ProbeDriver):
+        async def query(self, prompt, **kwargs):
+            yield Event.create("probe", 0, event_type)
+            pytest.fail("worker probe consumed events after its first success")
+
+    events = [
+        event
+        async for event in ProbeDriver({}).query_for_worker_probe(
+            "Reply with OK", model="m", cwd=str(tmp_path), env={}
+        )
+    ]
+
+    assert [event.event_type for event in events] == [event_type]
 
 
 @pytest.mark.asyncio
@@ -319,6 +350,9 @@ async def test_codex_worker_probe_waits_for_iteration_end(
         EventType.STEP_FINISH,
         EventType.ITERATION_END,
     ]
+    assert captured["query"]["permission_mode"] == "read-only"
+    assert not captured["query"].get("max_turns")
+    assert captured["query"]["allowed_tools"] == captured["query"]["disallowed_tools"] == []
 
 
 @pytest.mark.asyncio
@@ -384,6 +418,47 @@ async def test_set_keys_validated_persists_preset_catalog_path(
 
     entry = GlobalSettings.load(tmp_path / "settings.conf").api_keys[0]
     assert entry["model_catalog_path"] == path
+
+
+@pytest.mark.asyncio
+async def test_validate_provider_restores_exhausted_codex_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex 行内重测成功后，全局 EXHAUSTED 状态与 reset 调度一起恢复。"""
+    captured = _codex_preset_probe_env(monkeypatch)
+
+    async def reviewer_ok(self, prompt: str, **kwargs) -> HttpResult:
+        return HttpResult(text="OK", is_error=False, error="")
+
+    monkeypatch.setattr(AnthropicHttpClient, "request", reviewer_ok)
+    rotator = _codex_rotator(tmp_path)
+    await rotator.set_keys_validated(
+        [
+            {
+                "key": "sk",
+                "model": "glm-5.3",
+                "base_url": "https://open.bigmodel.cn/api/v1",
+                "runtime": "codex_cli",
+            }
+        ]
+    )
+    provider = rotator.get_provider(0)
+    reset_at = datetime.now(tz=UTC) + timedelta(hours=5)
+    provider.status = KeyStatus.EXHAUSTED
+    provider.exhausted_at = datetime.now(tz=UTC)
+    provider.reset_at = reset_at
+    provider.scope = "rate_limit"
+
+    result = await rotator.validate_provider(0, force=True)
+
+    assert result["success"] is True
+    assert captured["query"]["env"]["model_catalog_path"]
+    assert provider.status is KeyStatus.ACTIVE
+    assert provider.exhausted_at is None
+    assert provider.reset_at is None
+    assert provider.scope is None
+    assert not rotator._reset_tasks
 
 
 @pytest.mark.asyncio
@@ -488,7 +563,7 @@ async def test_codex_gateway_model_conversion_failure_reaches_validation_payload
 ) -> None:
     from workflow_controller.driver.codex_cli import _codex_line_to_events
 
-    class GatewayUnsupportedDriver:
+    class GatewayUnsupportedDriver(_CodexProbeDriver):
         async def query(self, prompt: str, **kwargs):
             line = json.dumps(
                 {
@@ -522,7 +597,7 @@ async def test_codex_gateway_model_conversion_failure_reaches_validation_payload
     )
     monkeypatch.setattr(
         "workflow_controller.driver.factory.create_driver",
-        lambda runtime, **kwargs: GatewayUnsupportedDriver(),
+        lambda runtime, **kwargs: GatewayUnsupportedDriver({}),
     )
 
     async def reviewer_ok(self, prompt: str, **kwargs):
@@ -1008,6 +1083,148 @@ async def test_set_keys_reuses_validations_after_provider_reordering(
 
     assert calls == {"worker": 2, "reviewer": 8}
     assert [provider.key for provider in rotator.get_providers()] == ["sk-2", "sk-1"]
+
+
+def test_custom_names_backfill_on_load(tmp_path: Path) -> None:
+    """存量无自定义名加载时确定性回填：模型名优先，冲突取 backup 序号。"""
+    from workflow_controller.core.auth_rotator.settings import GlobalSettings
+
+    GlobalSettings(
+        api_keys=[
+            {
+                "key": "sk-1",
+                "model": "glm",
+                "base_url": "https://a.test/v1",
+                "runtime": "claude_sdk",
+            },
+            {
+                "key": "sk-2",
+                "model": "glm",
+                "base_url": "https://b.test/v1",
+                "runtime": "codex_cli",
+            },
+            {
+                "key": "sk-3",
+                "model": "glm",
+                "base_url": "https://c.test/v1",
+                "runtime": "claude_sdk",
+            },
+            {
+                "key": "sk-4",
+                "model": "sonnet",
+                "base_url": "https://d.test/v1",
+                "runtime": "claude_sdk",
+            },
+        ]
+    ).save(tmp_path / "settings.conf")
+
+    rotator = _rotator(tmp_path)
+
+    expected = ["glm", "glm-backup-2", "glm-backup-3", "sonnet"]
+    assert [provider.custom_name for provider in rotator.get_providers()] == expected
+    status = rotator.get_key_status_dict()
+    assert [provider["custom_name"] for provider in status["providers"]] == expected
+    assert [key["custom_name"] for key in rotator.get_api_keys_for_ui()] == expected
+    settings = rotator.get_global_settings_dict()
+    assert [key["custom_name"] for key in settings["api_keys"]] == expected
+
+    state = json.loads((tmp_path / "auth_state.json").read_text(encoding="utf-8"))
+    assert [provider["custom_name"] for provider in state["providers"]] == expected
+    reloaded = _rotator(tmp_path)
+    assert [provider.custom_name for provider in reloaded.get_providers()] == expected
+    saved_entries = GlobalSettings.load(tmp_path / "settings.conf").api_keys
+    assert all("custom_name" not in entry for entry in saved_entries)
+
+
+def test_global_settings_custom_name_fallback_keeps_provider_indexes(
+    tmp_path: Path,
+) -> None:
+    """全局设置回退取 provider 名时按有效 key 条目对齐 provider 序号。"""
+    from workflow_controller.core.auth_rotator.settings import GlobalSettings
+
+    GlobalSettings(
+        api_keys=[
+            {
+                "key": "sk-1",
+                "model": "one",
+                "base_url": "https://a.test/v1",
+                "runtime": "claude_sdk",
+                "custom_name": "a",
+            },
+            {
+                "key": "sk-2",
+                "model": "two",
+                "base_url": "https://b.test/v1",
+                "runtime": "codex_cli",
+            },
+        ]
+    ).save(tmp_path / "settings.conf")
+
+    settings = _rotator(tmp_path).get_global_settings_dict()
+    assert [entry["custom_name"] for entry in settings["api_keys"]] == ["a", "two"]
+
+
+@pytest.mark.asyncio
+async def test_set_keys_auto_custom_name_and_manual_requirement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """保存时模型名未被占用即自动命名；被占用要求手动输入且全局唯一。"""
+    from workflow_controller.core.auth_rotator.settings import GlobalSettings
+
+    _counting_probe_env(monkeypatch)
+    rotator = _rotator(tmp_path)
+    first = {
+        "key": "sk-1",
+        "model": "glm",
+        "base_url": "https://a.test/v1",
+        "runtime": "claude_sdk",
+    }
+    second = {
+        "key": "sk-2",
+        "model": "glm",
+        "base_url": "https://b.test/v1",
+        "runtime": "claude_cli",
+    }
+
+    await rotator.set_keys_validated([first])
+    assert rotator.get_provider(0).custom_name == "glm"
+    assert GlobalSettings.load(tmp_path / "settings.conf").api_keys[0]["custom_name"] == "glm"
+
+    with pytest.raises(ValueError, match="请输入自定义名"):
+        await rotator.set_keys_validated([first, second])
+
+    second["custom_name"] = "glm-cli"
+    await rotator.set_keys_validated([first, second])
+    assert [provider.custom_name for provider in rotator.get_providers()] == ["glm", "glm-cli"]
+
+    duplicate = {**second, "key": "sk-3", "custom_name": "glm"}
+    with pytest.raises(ValueError, match="自定义名重复"):
+        await rotator.set_keys_validated([first, second, duplicate])
+
+
+@pytest.mark.asyncio
+async def test_set_keys_empty_model_conflict_names_automatic_provider_name(
+    tmp_path: Path,
+) -> None:
+    """空模型自动名冲突时提示自动命名，避免误称模型名。"""
+    rotator = _rotator(tmp_path)
+    named = {
+        "key": "sk-1",
+        "model": "glm",
+        "base_url": "https://a.test/v1",
+        "runtime": "claude_sdk",
+        "custom_name": "provider-2",
+    }
+    blank_model = {
+        "key": "sk-2",
+        "model": "",
+        "base_url": "https://b.test/v1",
+        "runtime": "claude_cli",
+    }
+
+    with pytest.raises(ValueError, match="自动命名 provider-2 已被占用"):
+        await rotator.set_keys_validated([named, blank_model])
 
 
 @pytest.mark.asyncio

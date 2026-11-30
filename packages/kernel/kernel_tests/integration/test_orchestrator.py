@@ -14,13 +14,21 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+import asyncio
+import json
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from workflow_controller.config.settings import AppConfig, HookServerConfig, SessionConfig
+from workflow_controller.config.settings import (
+    AppConfig,
+    HookServerConfig,
+    ReviewerConfig,
+    SessionConfig,
+)
 from workflow_controller.core.evaluator import PassThroughEvaluator
 from workflow_controller.core.orchestrator import Orchestrator
+from workflow_controller.session.session import Session
 
 
 @pytest.fixture
@@ -79,8 +87,247 @@ class TestOrchestrator:
         assert not orchestrator.hook_server_active
         assert not orchestrator.plugin_registry.plugins
 
+    async def test_hook_refresh_failure_stops_started_hook_server(
+        self,
+        monkeypatch,
+        orchestrator,
+        tmp_path,
+    ):
+        from workflow_controller.hooks.hook_config import HookConfigGenerator
+        from workflow_controller.hooks.server import HookServer, HookServerStartupError
+
+        cleanup_order: list[str] = []
+
+        async def start_hook_server(_hook_server: HookServer) -> None:
+            cleanup_order.append("start")
+
+        async def stop_hook_server(_hook_server: HookServer) -> None:
+            cleanup_order.append("stop")
+
+        def fail_hook_refresh(_self: object, _project_dir: object) -> None:
+            raise ValueError("settings write failed")
+
+        monkeypatch.setattr(HookServer, "start", start_hook_server)
+        monkeypatch.setattr(HookServer, "stop_server", stop_hook_server)
+        monkeypatch.setattr(HookConfigGenerator, "write_settings", fail_hook_refresh)
+        monkeypatch.setattr(orchestrator, "_maybe_start_reviewer", AsyncMock())
+        orchestrator.config.runtime = "claude_cli"
+        orchestrator.config.hook_server = HookServerConfig(
+            enabled=True,
+            host="127.0.0.1",
+        )
+        orchestrator = Orchestrator(
+            orchestrator.config,
+            default_project_dir=tmp_path,
+            hook_server_port_override=18999,
+        )
+
+        with pytest.raises(
+            HookServerStartupError,
+            match=r"Hook Server.*18999.*settings write failed",
+        ):
+            await orchestrator.start()
+
+        assert cleanup_order == ["start", "stop"]
+        assert not orchestrator.hook_server_active
+        assert not orchestrator.plugin_registry.plugins
+
+    async def test_boot_refreshes_claude_cli_hooks(self, monkeypatch, orchestrator, tmp_path):
+        from workflow_controller.hooks.server import HookServer
+
+        settings_file = tmp_path / ".claude" / "settings.json"
+        settings_file.parent.mkdir()
+        settings_file.write_text(
+            json.dumps(
+                {
+                    "permissions": {"allow": ["Bash(*)"]},
+                    "hooks": {
+                        "Stop": [
+                            {
+                                "hooks": [
+                                    {
+                                        "type": "http",
+                                        "url": "http://localhost:18701/hooks/stop",
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        orchestrator.config.runtime = "claude_cli"
+        orchestrator.config.hook_server = HookServerConfig(
+            enabled=True,
+            host="127.0.0.1",
+        )
+        orchestrator = Orchestrator(
+            orchestrator.config,
+            default_project_dir=tmp_path,
+            hook_server_port_override=18999,
+        )
+        monkeypatch.setattr(HookServer, "start", AsyncMock())
+        monkeypatch.setattr(orchestrator, "_maybe_start_reviewer", AsyncMock())
+
+        await orchestrator.start()
+
+        data = json.loads(settings_file.read_text(encoding="utf-8"))
+        hook = data["hooks"]["Stop"][0]["hooks"][0]
+        assert data["permissions"] == {"allow": ["Bash(*)"]}
+        assert hook["url"] == "http://127.0.0.1:18999/hooks/stop"
+        await orchestrator.shutdown()
+
+    async def test_claude_cli_activation_fails_without_hook_server(
+        self,
+        monkeypatch,
+        orchestrator,
+        tmp_path,
+    ):
+        from workflow_controller.hooks.server import HookServerStartupError
+
+        orchestrator.config.runtime = "claude_cli"
+        orchestrator.config.reviewer = ReviewerConfig(enabled=False)
+        monkeypatch.setattr(orchestrator, "_maybe_start_reviewer", AsyncMock())
+        await orchestrator.start()
+
+        with pytest.raises(HookServerStartupError, match="active Hook Server"):
+            await orchestrator.start_session_with_config(
+                SessionConfig(
+                    name="worker",
+                    role="worker",
+                    cwd=str(tmp_path),
+                    runtime="claude_cli",
+                    initial_prompt="test",
+                )
+            )
+        await orchestrator.shutdown()
+
+    async def test_claude_cli_activation_refreshes_stale_hooks(
+        self,
+        monkeypatch,
+        orchestrator,
+        tmp_path,
+    ):
+        from workflow_controller.hooks.server import HookServer
+
+        settings_file = tmp_path / ".claude" / "settings.json"
+        settings_file.parent.mkdir()
+        settings_file.write_text(
+            json.dumps({"hooks": {"Stop": []}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        orchestrator.config.runtime = "claude_sdk"
+        orchestrator.config.hook_server = HookServerConfig(
+            enabled=True,
+            host="127.0.0.1",
+        )
+        orchestrator = Orchestrator(
+            orchestrator.config,
+            default_project_dir=tmp_path,
+            hook_server_port_override=18999,
+        )
+        orchestrator.config.reviewer = ReviewerConfig(enabled=False)
+        monkeypatch.setattr(HookServer, "start", AsyncMock())
+        monkeypatch.setattr(orchestrator, "_maybe_start_reviewer", AsyncMock())
+        loop = MagicMock()
+        loop.take_over = AsyncMock()
+        loop.run = AsyncMock()
+        monkeypatch.setattr(orchestrator, "_new_loop", lambda _session_id: loop)
+        await orchestrator.start()
+
+        session = await orchestrator.start_session_with_config(
+            SessionConfig(
+                name="worker",
+                role="worker",
+                cwd=str(tmp_path),
+                runtime="claude_cli",
+                initial_prompt="test",
+            )
+        )
+        await asyncio.sleep(0)
+
+        data = json.loads(settings_file.read_text(encoding="utf-8"))
+        hook = data["hooks"]["Stop"][0]["hooks"][0]
+        assert hook["url"] == "http://127.0.0.1:18999/hooks/stop"
+        await orchestrator.stop_session(session.id)
+        await orchestrator.shutdown()
+
+    async def test_claude_cli_hooks_use_effective_hook_port(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        from workflow_controller.hooks.server import HookServer
+
+        config = AppConfig(
+            project_dir=str(tmp_path),
+            runtime="claude_cli",
+            hook_server=HookServerConfig(
+                enabled=True,
+                host="127.0.0.1",
+            ),
+            reviewer=ReviewerConfig(enabled=False),
+        )
+        orchestrator = Orchestrator(
+            config,
+            default_project_dir=tmp_path,
+            hook_server_port_override=18999,
+        )
+        monkeypatch.setattr(HookServer, "start", AsyncMock())
+        monkeypatch.setattr(orchestrator, "_maybe_start_reviewer", AsyncMock())
+
+        await orchestrator.start()
+
+        settings_file = tmp_path / ".claude" / "settings.json"
+        data = json.loads(settings_file.read_text(encoding="utf-8"))
+        hook = data["hooks"]["Stop"][0]["hooks"][0]
+        assert orchestrator.effective_hook_server_port == 18999
+        assert orchestrator.hook_server_base_url == "http://127.0.0.1:18999"
+        assert orchestrator._hook_server.port == 18999
+        assert hook["url"] == "http://127.0.0.1:18999/hooks/stop"
+        await orchestrator.shutdown()
+
+    async def test_codex_cli_hooks_use_effective_hook_port(
+        self,
+        tmp_path,
+    ):
+        from workflow_controller.hooks.server import HookServer
+
+        config = AppConfig(
+            project_dir=str(tmp_path),
+            runtime="codex_cli",
+            hook_server=HookServerConfig(
+                enabled=True,
+                host="127.0.0.1",
+            ),
+            reviewer=ReviewerConfig(enabled=False),
+        )
+        orchestrator = Orchestrator(
+            config,
+            default_project_dir=tmp_path,
+            hook_server_port_override=18999,
+        )
+        session = Session(
+            config=SessionConfig(
+                name="codex-worker",
+                role="worker",
+                cwd=str(tmp_path),
+                runtime="codex_cli",
+                initial_prompt="test",
+            )
+        )
+        getattr(orchestrator.pool, "_sessions")[session.id] = session
+        orchestrator._hook_server = HookServer(port=18999, host="127.0.0.1")
+        orchestrator._refresh_runtime_hooks(session.config.runtime, tmp_path)
+        driver_hooks = orchestrator.make_driver_hooks(session.id)
+
+        assert driver_hooks.hook_server_base_url == "http://127.0.0.1:18999"
+        assert driver_hooks.file_change_hook_url == "http://127.0.0.1:18999"
+        assert (tmp_path / ".codex" / "hooks.json").exists()
+
     async def test_register_session_captures_task_started(self, orchestrator):
-        """sdk 路径的 TaskStartedMessage（subtype=task_started）也要存 sdk_session_id，
+        """sdk 路径的 TaskStartedMessage（subtype=task_started）也要存 native_session_id，
         否则 claude_sdk 永远拿不到 id，resume 无 id 可用。
         """
         from workflow_controller.session.events import Event, EventType
@@ -96,7 +343,7 @@ class TestOrchestrator:
             data={"type": "system", "subtype": "task_started", "session_id": "sdk-xyz"},
         )
         await getattr(orchestrator, "_register_session")(event)
-        assert session.sdk_session_id == "sdk-xyz"
+        assert session.native_session_id == "sdk-xyz"
         await orchestrator.shutdown()
 
     async def test_register_evaluator(self, orchestrator):
