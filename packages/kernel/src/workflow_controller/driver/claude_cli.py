@@ -36,6 +36,7 @@ from workflow_controller.driver.cli_base import (
     CLIDriverBase,
     error_end_events,
     is_stderr_error_line,
+    iter_reader_lines,
     kill_proc_group,
     spawn_failure_events,
 )
@@ -44,7 +45,6 @@ from workflow_controller.hooks.server import HookServerStartupError
 from workflow_controller.session.usage import context_input_tokens
 
 if TYPE_CHECKING:
-    from asyncio import StreamReader
     from collections.abc import AsyncIterator, Callable
     from datetime import datetime
 
@@ -93,22 +93,6 @@ class ClaudeCLIDriver(CLIDriverBase):
         self._command_prefix: list[str] = command_prefix or []
         self._pre_trust = pre_trust
 
-    def refresh_hooks(
-        self,
-        project_dir: Path,
-        *,
-        hook_server_active: bool,
-        hook_server_host: str,
-        hook_server_port: int,
-    ) -> None:
-        """Refresh Claude CLI HTTP hooks and require a live Hook Server."""
-        if not hook_server_active:
-            raise HookServerStartupError("Claude CLI session requires an active Hook Server")
-        HookConfigGenerator(
-            port=hook_server_port,
-            host=hook_server_host,
-        ).write_settings(project_dir.resolve())
-
     @property
     def claude_bin(self) -> str:
         """本 driver 启动的 claude 可执行文件。"""
@@ -151,6 +135,22 @@ class ClaudeCLIDriver(CLIDriverBase):
         for start in lineage.observe_raw(line_bytes):
             if start["agent_id"]:
                 await hooks.on_subagent_start(session_id, start)
+
+    def refresh_hooks(
+        self,
+        project_dir: Path,
+        *,
+        hook_server_active: bool,
+        hook_server_host: str,
+        hook_server_port: int,
+    ) -> None:
+        """Refresh Claude CLI HTTP hooks and require a live Hook Server."""
+        if not hook_server_active:
+            raise HookServerStartupError("Claude CLI session requires an active Hook Server")
+        HookConfigGenerator(
+            port=hook_server_port,
+            host=hook_server_host,
+        ).write_settings(project_dir.resolve())
 
     @override
     async def _query_events(self, prompt: str, opts: QueryOptions) -> AsyncIterator[Event]:
@@ -277,7 +277,7 @@ class ClaudeCLIDriver(CLIDriverBase):
             raise RuntimeError("claude 子进程 stdout 未创建")
         usage_tracker: dict[str, Any] = {}
         lineage = ClaudeSubagentLineage()
-        async for line_bytes in _split_lines(proc.stdout):
+        async for line_bytes in iter_reader_lines(proc.stdout):
             if self._stop_event.is_set():
                 return
             await self._notify_subagent_starts(line_bytes, lineage, session_id, hooks)
@@ -571,31 +571,10 @@ async def _drain_stderr(
         if proc.stderr is None:
             raise RuntimeError("claude 子进程 stderr 未创建")
         # 与 stdout 一致的分块切行，避免 LimitOverrunError 提前终止 drain。
-        async for line_bytes in _split_lines(proc.stderr):
+        async for line_bytes in iter_reader_lines(proc.stderr):
             _log_stderr_line(line_bytes, lines, error_lines)
     except Exception:
         logger.debug("stderr drain ended", exc_info=True)
-
-
-async def _split_lines(reader: StreamReader) -> AsyncIterator[bytes]:
-    """Read 64KB chunks from *reader* and yield newline-terminated lines,
-    buffering across chunk boundaries; a trailing line without a newline at
-    EOF is yielded too.
-
-    用 bytearray 累积避免 bytes 的整块重分配 + 全量拷贝——大 JSON 单行下
-    `buf += chunk` 每次把已累积的几 MB 全拷一遍会退化成 O(n²)。
-    """
-    buf = bytearray()
-    while True:
-        chunk = await reader.read(65536)
-        if not chunk:
-            break
-        buf += chunk
-        while b"\n" in buf:
-            line_bytes, buf = buf.split(b"\n", 1)
-            yield bytes(line_bytes)
-    if buf:
-        yield bytes(buf)
 
 
 def _log_stderr_line(

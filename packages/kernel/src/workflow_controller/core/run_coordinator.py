@@ -34,6 +34,7 @@ import functools
 import hashlib
 import json
 import logging
+import re
 import shutil
 import threading
 import time
@@ -129,6 +130,7 @@ _FROZEN_ENTRY_MARKER = (
 _LAYR_CONFIG_NAME = (
     "layr.yaml"  # layr 程序的组件面配置（从程序目录向上找，同名同序镜像 layr 侧 find_layr_config）
 )
+_RUN_ID_RE = re.compile(r"[0-9a-f]{12}")  # 与 RunStore.mint 的 uuid4().hex[:12] 同格式
 
 
 def _find_layr_config(start_dir: Path) -> Path | None:
@@ -1054,7 +1056,12 @@ class RunCoordinator:
         可安全重试：run 不存在或已删过不报错，重试只补做物理删除；
         work_dir 在 run 根之外，不删。驱逐成员前先给每个成员广播
         session_delete（只通知不落库），触发插件的按 session 清理。
+        run_id 不是 12 位十六进制格式或解析后逃出 runs 根时整体拒绝（记录与磁盘都不碰）。
         """
+        run_root = self._deletable_run_root(run_id)
+        if run_root is None:
+            logger.warning("delete_run: refused malformed run_id %r", run_id)
+            return
         run: RunRecord | None = None
         with contextlib.suppress(RunNotFoundError):
             run = await self._run_store.get(run_id)
@@ -1066,11 +1073,7 @@ class RunCoordinator:
         session_ids = await self._run_store.delete_run(run_id)
         for sid in session_ids or []:
             await self._broadcast_session_delete(sid)
-        await asyncio.to_thread(
-            shutil.rmtree,
-            self.run_data_root(run_id),
-            ignore_errors=True,
-        )
+        await asyncio.to_thread(shutil.rmtree, run_root, ignore_errors=True)
         self._run_kinds.pop(run_id, None)
         self._stop_marked.discard(run_id)
         if session_ids is None:
@@ -1332,6 +1335,16 @@ class RunCoordinator:
         return await self._terminal.sequence(
             run_id, finish_status=finish_status, drain_timeout=drain_timeout
         )
+
+    def _deletable_run_root(self, run_id: str) -> Path | None:
+        """物理删除目标：run_id 须为 12 位十六进制格式且解析后仍是 runs 根的严格子路径，否则 None。"""
+        if not _RUN_ID_RE.fullmatch(run_id):
+            return None
+        root = self.run_data_root(run_id).resolve()
+        runs_root = self.runs_data_root()
+        if root == runs_root or not root.is_relative_to(runs_root):
+            return None
+        return root
 
     def _freeze_program(self, run_id: str, program: Path) -> Path:
         """程序冻结进 run 根 program/：run 的执行不随外部文件漂移。

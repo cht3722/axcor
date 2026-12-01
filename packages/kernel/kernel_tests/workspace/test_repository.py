@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import subprocess
 import tarfile
 from typing import TYPE_CHECKING
@@ -38,11 +39,16 @@ if TYPE_CHECKING:
 
 WRITER_LOCAL_PATHSPECS = ("op/build", "*.log")
 
+# git 一律走绝对路径（CodeCheck G.EDV.05）；测试环境缺 git 直接失败
+_GIT = shutil.which("git")
+if _GIT is None:
+    raise RuntimeError("测试需要 git 可执行文件")
+
 
 def _run_git(args: Sequence[str], cwd: Path) -> str:
     """测试侧 git 调用：失败即断言。"""
     proc = subprocess.run(
-        ["git", *args],
+        [_GIT, *args],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -52,9 +58,11 @@ def _run_git(args: Sequence[str], cwd: Path) -> str:
     return proc.stdout
 
 
-def _run_git_bytes(args: Sequence[str], cwd: Path, *, input: bytes | None = None) -> bytes:
+def _run_git_bytes(args: Sequence[str], cwd: Path, *, stdin_data: bytes | None = None) -> bytes:
     """测试侧 git 调用（字节输出，路径不转码）：失败即断言。"""
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=False, input=input)
+    proc = subprocess.run(
+        [_GIT, *args], cwd=cwd, capture_output=True, check=False, input=stdin_data
+    )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout
 
@@ -89,7 +97,7 @@ def _collect_files(root: Path, skip_top: set[str] = frozenset()) -> dict[str, by
 def _extract_commit_tree(repo_dir: Path, commit: str, dest: Path) -> None:
     """把私有仓某提交的树解包到 dest。"""
     archive = subprocess.run(
-        ["git", "--git-dir", str(repo_dir), "archive", commit],
+        [_GIT, "--git-dir", str(repo_dir), "archive", commit],
         capture_output=True,
         check=True,
     ).stdout
@@ -119,8 +127,9 @@ async def test_import_baseline_captures_full_root_state(tmp_path: Path) -> None:
     _extract_commit_tree(repository.repo_dir, refs.seed_checkpoint, extracted)
     extracted_files = _collect_files(extracted)
     mirror_prefix = f"{INNER_GIT_RESERVED_PATH}/"
+    prefix_len = len(mirror_prefix)
     mirror_files = {
-        path[len(mirror_prefix) :]: content
+        path[prefix_len:]: content
         for path, content in extracted_files.items()
         if path.startswith(mirror_prefix)
     }
@@ -251,11 +260,11 @@ async def test_git_output_round_trips_non_utf8_paths(tmp_path: Path) -> None:
     # macOS 文件系统拒绝非法 UTF-8 文件名，经 cacheinfo 以字节 argv 注入索引
     raw_path = b"caf\xe9.bin"
     blob_sha = _run_git_bytes(
-        ["hash-object", "-w", "--stdin"], repository.repo_dir, input=b"payload"
+        ["hash-object", "-w", "--stdin"], repository.repo_dir, stdin_data=b"payload"
     ).strip()
     subprocess.run(
         [
-            b"git",
+            os.fsencode(_GIT),
             b"update-index",
             b"--add",
             b"--cacheinfo",
@@ -281,6 +290,6 @@ async def test_git_output_round_trips_non_utf8_paths(tmp_path: Path) -> None:
         ["update-index", "-z", "--force-remove", "--stdin"],
         work_tree=root,
         cwd=root,
-        input="\0".join(paths) + "\0",
+        stdin_text="\0".join(paths) + "\0",
     )
     assert b"caf\xe9.bin" not in _run_git_bytes(["ls-files", "-z"], repository.repo_dir)
