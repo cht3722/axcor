@@ -464,6 +464,8 @@ Provider 校验通过 `Driver.query_for_worker_probe()` 启动 worker 探测。`
 
 `ProviderEnvBuilder.apply_provider_settings()` 把 provider 值写入本次查询的环境副本。`prepare_model_and_env()` 负责环境白名单、模型选择和覆盖顺序。会话查询先确定模型，再合并会话级环境覆盖。worker 探测从空环境开始，优先采用 provider 设置生成的模型。OpenCode 的路由与配置注入、Codex 的显式 provider 字段与 catalog 规则分别由对应 driver 实现。OpenCode 的端点协议发现和 Codex 的 catalog 校验仍先于 worker 探测。反馈评估和 Reviewer HTTP 仍使用原有环境入口。
 
+`CLIDriverBase._query_events()` 的调用结果可直接用 `async for` 消费。基类用 `def` 声明返回 `AsyncIterator[Event]`。四个驱动均将 `_query_events()` 实现为带 `yield` 的 `async def`，并用 `typing.override` 标记该覆写。
+
 四个实现：
 
 | Driver | 方式 | 适用 |
