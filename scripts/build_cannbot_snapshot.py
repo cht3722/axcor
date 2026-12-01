@@ -16,7 +16,8 @@
 """cannbot 快照线构建工具。
 
 在 ``export_subset --profile cannbot`` 导出之上叠加 license-only 差异
-（CANN Open Software License Agreement Version 2.0），用 git plumbing 落到
+（CANN Open Software License Agreement Version 2.0；模块不携带 LICENSE——
+与 cannbot 仓根逐字节重复，删除以免 OAT 登记），用 git plumbing 落到
 常驻快照分支 ``cannbot-snapshot``（父提交连续），并打带 manifest 附注的
 tag。axcor 工作树保持 MIT 不动；除 license 外的修改一律先回 main 再同步。
 """
@@ -37,7 +38,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = Path(__file__).resolve().parent
 SNAPSHOT_BRANCH = "cannbot-snapshot"
 DEFAULT_PLUGINS = ("graph", "agent-traceback")
-LICENSE_SOURCE = SCRIPTS_DIR / "cannbot_license" / "LICENSE.txt"
 LICENSE_REF = "LicenseRef-CANN-2.0"
 COPYRIGHT_TEXT = "Copyright (c) 2026 Workflow Controller Contributors"
 COMMENT_PREFIXES = ("#", "//")
@@ -100,7 +100,12 @@ def replace_mit_header(lines: list[str]) -> list[str] | None:
 
 
 def switch_license(target: Path, members: list[str]) -> dict[str, int]:
-    """license-only 切换：LICENSE 正文、全部 MIT 通知头、成员包 pyproject license 字段。"""
+    """license-only 切换：全部 MIT 通知头、成员包 pyproject license 字段；根 LICENSE 删除。
+
+    模块 LICENSE 与 cannbot 仓根 LICENSE 逐字节一致，属冗余：文件头里
+    「See LICENSE in the root of the software repository」在 cannbot 树内
+    即指仓根 LICENSE；删除后 OAT 无需 filteritem 登记。
+    """
     counts = {"headers": 0, "pyproject": 0}
     for path in sorted(target.rglob("*")):
         if not path.is_file():
@@ -113,7 +118,7 @@ def switch_license(target: Path, members: list[str]) -> dict[str, int]:
         if replaced is not None:
             path.write_text("".join(replaced), encoding="utf-8")
             counts["headers"] += 1
-    (target / "LICENSE").write_text(LICENSE_SOURCE.read_text(encoding="utf-8"), encoding="utf-8")
+    (target / "LICENSE").unlink(missing_ok=True)
     # uv.lock 无 MIT 头可转换（工具生成文件）：直接补 CANN 头注释（TOML 支持 # 注释，
     # 且 uv lock 重生成会保留头部注释——导出侧重解析后此处每次重补，结论确定）。
     uv_lock = target / "uv.lock"
@@ -203,7 +208,7 @@ def build_manifest(
             f"plugins: {', '.join(plugins)}（另含 kernel 与 fake-driver）",
             f"files: {stats['files']}（py {stats['py']}）",
             "license: CANN Open Software License Agreement Version 2.0"
-            "（LICENSE 正文 + py 头 + 包 pyproject LicenseRef-CANN-2.0）",
+            "（py 头 + 包 pyproject LicenseRef-CANN-2.0；模块不携带 LICENSE，与仓根一致）",
         ]
     )
 

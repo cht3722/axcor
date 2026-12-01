@@ -93,9 +93,7 @@ def test_switch_license_on_mini_subset(tmp_path: Path) -> None:
     assert pyproject.read_text(encoding="utf-8").endswith(
         f'license = "{snapshot_tool.LICENSE_REF}"\n'
     )
-    assert (tmp_path / "LICENSE").read_text(encoding="utf-8") == (
-        snapshot_tool.LICENSE_SOURCE.read_text(encoding="utf-8")
-    )
+    assert not (tmp_path / "LICENSE").exists()
 
 
 def test_switch_license_adds_cann_header_to_uv_lock(tmp_path: Path) -> None:
