@@ -4,7 +4,7 @@ title: "traceback 工作区隔离与统一回滚技术规格（git worktree 写�
 status: Frozen
 owner: "chenyangwang"
 created: 2026-11-23
-updated: 2026-11-30
+updated: 2026-12-02
 related_adrs:
   - docs/adr/0001-worktree-scope-tree-unified-rollback.md
 related_specs:
@@ -18,6 +18,8 @@ related_plans:
 > 本规格是 [ADR-0001](../adr/0001-worktree-scope-tree-unified-rollback.md) 的协议全文，已于 2026-11-24 冻结（S0a 三轮评审落档）；修改须先走设计评审。方案选型理由与被否决方案见 ADR，本文不重复。前置阅读：[RSI 在线时长修复闭环规格](rsi-online-repair-loop.md)；本文只定义闭环中「回滚」的文件态实现与归属模型。
 >
 > 2026-11-30 评审核对修订（决策见 ADR 补充决策 D17–D19）：暂停期推进节点回滚链与暂停态完成判据（§9.1、§9.4）、回执可核对字段（§9.4）、换序重放的一般情形与失败语义（§9.2.1）、运行中事件的检查点引用（§14）；措辞修正「集成线始终绿色」（§1.2、§6.1）与「重试优先复用工作区」（§6.1）。
+>
+> **落地范围（2026-12-02）**：本文描述 `traceback` 分支的完整终态；main 当前只落地**节点级回滚**。子代理级回滚（§9.3）、派发屏障与组仲裁（§10）、`agent_traceback` 插件退役（§13 第 4、5 条）暂不落地，相关条款保留为设计记录并逐处标注「main 暂不落地」。
 
 ## 1. 需求与术语
 
@@ -245,7 +247,7 @@ Graph 映射（住在 graph 插件内）：executor 出生 → `PrepareScopeWork
 | 项 | 规则 |
 |---|---|
 | 私有仓 | `<root>/.workflow-controller/scopes/<run_id 或 session_id>/repo.git`：独立对象库与 refs；`core.hooksPath` 置空 |
-| 根检出 | **不用 worktree**：以 `GIT_DIR=<repo.git> GIT_WORK_TREE=<root>` 分离环境操作；根目录不出现任何 OpsBot git 元数据 |
+| 根检出 | **不用 worktree**：以 `GIT_DIR=<repo.git> GIT_WORK_TREE=<根检出落点>` 分离环境操作，落点一律取根记录的 `workspace_ref`（Graph 为根目录；单会话为树内 `root/`，D5 原目录运行期保持基线）；检出目录不出现任何 OpsBot git 元数据。分离环境共用私有仓共享索引，索引状态与该落点绑定——对别的目录做根检出操作（状态复核、检出重置）会踩掉根检出的索引现场 |
 | 子作用域工作区 | 标准 `git worktree add`（`.git` 指针在托管目录树内） |
 | 基线提交 | 全量导入工作树实际状态：脏文件 + 未跟踪文件 + 用户内部 git 状态（`.git` → `.workflow-controller-inner-git/` 保留路径镜像，独立趟、不受 ignore 约束）；排除私有仓/工作区/快照目录自身 |
 | 用户仓 | 完全不被修改（分支、HEAD、index、stash、hooks） |
@@ -276,7 +278,7 @@ $WORK_DIR/（Graph）/ <session cwd>/（单 session）
 
 不用 /tmp：容量、重启清理与误删风险；生命周期与 Run/session 绑定统一 GC；可配置替代根目录。
 
-作用域键进入私有仓分支名（`scope/<转义作用域键>`，含换代后缀 `-e<代次>`）与工作区目录名时统一转义：仅字母、数字、`_`、`-` 原样保留，其余字符按 UTF-8 逐字节编码为 `%XX`（`%` 自身亦转义）。运行时子图节点 ID 形如 `parent:child`，冒号对 Git 分支名为非法字符，转义后分支名恒合法；键本身含 `%XX` 字样时经 `%` 转义不会与被转义键碰撞。作用域记录、检查点行与编排引用一律保存原始作用域键，转义只发生在作用域键映射为分支名与目录名的边界。
+Git 分支名中的作用域键保留字母、数字、`_`、`-`，其余字符按 UTF-8 字节编码为 `%XX`。工作区目录使用同一字节映射，但将转义标记写作 `~XX`，避免 CLI 把目录名当作 URL 转义。原有工作区保持旧路径。作用域记录、检查点行与编排引用保存原始键。
 
 ## 6. 作用域生命周期与路径策略
 
@@ -506,7 +508,7 @@ nodes:
 
 ### 8.4 与 RSI 闭环的衔接
 
-`fault.workspace_conflict` 与 `fault.scope_quiesce_failed` 进 watchdog 开放词表；RSI 适配器把它们与 `fault.node_timeout` 同级映射为停止信号；诊断证据里的 merge-path diff 即「谁改了什么」。
+`fault.workspace_conflict` 与 `fault.scope_quiesce_failed` 进 watchdog 开放词表；RSI 适配器把它们与超时信号同级映射为停止信号（节点超时信号由适配器自算）；诊断证据里的 merge-path diff 即「谁改了什么」。
 
 ## 9. 回滚语义：统一异步确认链
 
@@ -580,6 +582,7 @@ sequenceDiagram
 PREPARED(expected_root_head, expected_root_epoch)
 → [闸门] 暂停所有活动写者
 → 复核当前 root_integration_head / root_epoch 与 PREPARED 一致；不一致 → 停止并报告分叉
+→ 复核根检出排空后仍干净（闸门外校验与静止之间到达的写入会被 reset 丢弃，不得静默吞掉）；脏 → 停止，先经集成落账再回退
 → 校验 reset 目标（目标 scope_start 检查点记录的 integration_commit）：
   ① 已在宿主登记；② 属于当前集成线；③ 是当前 root_integration_head 的祖先；
   ④ 树内不含 writer_local 路径变更。任一不满足 → 停止报告分叉，绝不 reset
@@ -627,6 +630,8 @@ PREPARED(expected_root_head, expected_root_epoch)
 schema 已就绪：谱系判据的数据源 `integration_base_commit` 已冻结在账本（§7），无需预留字段。
 
 ### 9.3 子代理级回滚（Graph 与单 session 共用）
+
+> main 暂不落地：子代理级回滚不进 main，本节保留为设计记录。
 
 ```mermaid
 sequenceDiagram
@@ -732,6 +737,8 @@ pending →（decide 推进，全量复核映射/代次/root epoch，任一目�
 
 ## 10. 派发屏障：`before_subagent_dispatch`
 
+> main 暂不落地：派发屏障与组仲裁不进 main，本章保留为设计记录。
+
 ### 10.1 为什么现有拦截器不够
 
 opencode 驱动通过 400ms 轮询 session DB 发现子会话：拦截器触发时子代理可能已执行甚至写文件。claude SDK 的 SubagentStart 是进程内 hook，时序更接近派发点，但两者都未承诺「子代理启动前 + 可注入 cwd」。
@@ -809,15 +816,15 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 | 实测状态 | 恢复动作 |
 |---|---|
 | HEAD == expected parent head | 操作未生效：可安全重试或放弃 |
-| HEAD == GIT_WRITTEN 记录的 actual new head | 只补账，不再执行 Git 写 |
+| HEAD == GIT_WRITTEN 记录的 actual new head | 只补账，不再重放操作本身（引用推进已是事实；例外：集成线回退的根检出幂等重同步，见各操作要点） |
 | 崩溃在 commit 后、GIT_WRITTEN 前 | 核对预期 ref 上的提交：`parent == expected_old_head` 且 message 中 `client_op_id` **唯一匹配** → 补记新头继续落账；不能唯一确认 → 停止报告分叉 |
 | 其他任意值（含 HEAD 已前进到后续合法提交） | **停止自动恢复并报告分叉**——回退会删除后续合法成果，禁止 |
 
-各操作的步骤链与恢复要点：建区（有意图无 scope → 清理半成品）；检查点（==new head → 补行；未记 new head → 判据核验；否则检查点不存在）；集成（同三态判据）；集成线回退（须同时精确匹配 root head 与 epoch 且目标通过 §9.2 校验才补账）；会话替换（绑定匹配 → 补齐，否则废弃该 session）。操作 id = `client_op_id`，全链路透传。
+各操作的步骤链与恢复要点：建区（有意图无 scope → 清理半成品——工作树与本次创建的分支，旧代次分支保留）；检查点（==new head → 补行；未记 new head → 判据核验；否则检查点不存在）；集成（同三态判据）；集成线回退（须同时精确匹配 root head 与 epoch 且目标通过 §9.2 校验才补账；补账先把根检出幂等重同步到已生效新头——引用推进与检出同步是两步，停在中间态时不重同步会让下一次根侧状态提交把旧线内容当未提交变化落回线上）；会话替换（绑定匹配 → 补齐，否则废弃该 session）。操作 id = `client_op_id`，全链路透传。
 
 **作用域记录核对**（工作区树运行时不在位时的重建）：
 
-1. **读表**：从 `scopes` 表读出该树的全部行（§7）装入作用域记录——状态、两层代次、工作区引用、双基线与属主取自行，根代次取自根行；闸门状态归 `running`。
+1. **读表**：从 `scopes` 表读出该树的全部行（§7）装入作用域记录——状态、两层代次、工作区引用、双基线与属主取自行，根代次取自根行；闸门状态归 `running`。装载校验恰好一个根、父子引用闭合且全部行自根可达——环或根外游离行会让遍历静默漏行甚至挂死，显式失败、不装载。
 2. **对操作日志**：挂起操作按上表三态在其所在的引用上核对（建区的新头在新作用域分支、集成在父作用域引用、恢复在作用域自己的分支、集成线回退在集成线），分叉即停。核对通过（操作已生效）后把操作的记录变更补到行上，再完成操作收尾：
 
    | 操作 | 记录变更 |
@@ -825,7 +832,7 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
    | 建区 | 只做操作收尾，不补行：半成品作用域不进作用域记录，由编排层重发建区 |
    | 集成 | 该作用域转 `integrated` |
    | 组检查点恢复 | 目标作用域代次 +1 并保持 `active`，其后代各自废弃换代 |
-   | 集成线回退 | 根代次 +1（线未动则不推进），失效作用域各自废弃换代 |
+   | 集成线回退 | 根检出幂等重同步到已生效新头，根代次 +1（线未动则不推进），失效作用域各自废弃换代 |
 
    意图未生效的操作直接放弃，行不动。补账幂等：行已是后果形态时跳过。
 3. **对盘上事实**：`active` 与 `awaiting_integration` 的作用域，工作区目录与分支必须在，不在即作用域损坏，显式失败、不做推断回落；`integrated`、`released`、`discarded`、`conflicted` 的行，工作区在不在盘都不改状态，其中 `released` 与 `discarded` 的行若工作区仍在盘（记录已落表、工作区移除未完成的崩溃窗口），按账移除工作区、分支保留。
@@ -847,11 +854,11 @@ PREPARED(expected_old_head)          # 意图落盘：精确旧头、两层 epoc
 1. 回溯是通用执行语义：作用域、检查点、恢复由 `core/` 提供，随 traceback 开关生效。
 2. 核心与编排插件解耦：核心只认作用域；Graph 语义经不透明引用与通用动作/通知表达；架构门禁加双向规则。
 3. 迁移期插件经 PluginServices/SDK 端口调用核心能力（不 import `core`）；若端口暴露成本过高，插件保留内部实现至退役时一次性切换——不为迁移新增架构债务。
-4. **`agent_traceback` 插件在全部开发完成且测试通过后才退役删除**：退役前需先把对话恢复、文件预览、清理逻辑（reaper）迁移并回归通过；`file_provenance` 不在删除范围。
+4. **`agent_traceback` 插件在全部开发完成且测试通过后才退役删除**：退役前需先把对话恢复、文件预览、清理逻辑（reaper）迁移并回归通过；`file_provenance` 不在删除范围。（main 暂不落地：插件保留，snapshot 模式与子代理级对话恢复仍由插件提供。）
 
 允许「最坏情况重写」：模块整体搬运 + 公有 API 重建；与统一模型冲突时直接在 `core/restore` 重写。
 
-5. **快照代能力退役（2026-11-27 修订）**：SnapshotEngine 的快照模式、历史检查点兼容读取、快照代检查点重放与 `import-db`（外部 session db 文件重建）不再保留。旧 `checkpoints` 表的唯一在册写入方是 `import-db`（运行会话只写 `scope_checkpoints`），删除后读取与重放面只剩读取已退役插件时代的存量数据，且两仓均无调用方；上述能力连同其 CoreAPI 方法、工作区代检查点预览面与 fork 目录回收链一并删除。单 session 回溯只保留工作区模式（作用域树 + 子代理级回滚，§9.3）。
+5. **快照代能力退役（2026-11-27 修订）**：SnapshotEngine 的快照模式、历史检查点兼容读取、快照代检查点重放与 `import-db`（外部 session db 文件重建）不再保留。旧 `checkpoints` 表的唯一在册写入方是 `import-db`（运行会话只写 `scope_checkpoints`），删除后读取与重放面只剩读取已退役插件时代的存量数据，且两仓均无调用方；上述能力连同其 CoreAPI 方法、工作区代检查点预览面与 fork 目录回收链一并删除。单 session 回溯只保留工作区模式（作用域树 + 子代理级回滚，§9.3）。（main 暂不落地：`agent_traceback` 插件保留，snapshot 模式仍由插件提供。）
 
 ## 14. 与 RSI 闭环的衔接
 
