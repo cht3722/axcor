@@ -21,6 +21,7 @@ opencode.db（定位优先级见 find_opencode_db）。
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -98,6 +99,42 @@ def _is_safe_session_id(session_id: str) -> bool:
     if Path(session_id).name != session_id:
         return False
     return not any(ch in session_id for ch in "*?[")
+
+
+@functools.lru_cache(maxsize=1)
+def _cpx_capture_locations() -> dict[str, Any]:
+    """随包分发的 cpx 捕获目录约定；只读一次并缓存。"""
+    resource = Path(__file__).parents[1] / "resources" / "cpx_capture_locations.json"
+    return json.loads(resource.read_text(encoding="utf-8"))
+
+
+def _find_cpx_capture(session_id: str, cwd: str, env: Mapping[str, str] | None) -> Path | None:
+    """按代理目录与压缩后缀的优先顺序查找 cpx 捕获。"""
+    if not _is_safe_session_id(session_id):
+        return None
+    locations = _cpx_capture_locations()
+    effective_env = {**os.environ, **(env or {})}
+    configured = effective_env.get(locations["directory_env"], "").strip()
+    if configured == "~" or configured.startswith("~/"):
+        # expanduser 读服务进程 HOME；会话覆盖 HOME 时须按有效 HOME 展开
+        session_home = effective_env.get("HOME", "").strip() or str(Path.home())
+        configured = str(Path(session_home)) + configured[1:]
+    elif configured.startswith("~"):
+        # ~user 仍解析为系统用户目录
+        configured = str(Path(configured).expanduser())
+    roots = [Path(configured)] if configured else []
+    homes = [Path.home()]
+    if home := effective_env.get("HOME", "").strip():
+        homes.insert(0, Path(home))
+    for home_dir in homes:
+        roots.extend(home_dir / directory for directory in locations["home_directories"])
+    workdir = Path(cwd or ".").expanduser()
+    for root in dict.fromkeys((workdir / root).absolute() for root in roots):
+        for suffix in (".jsonl", ".jsonl.gz", ".jsonl.7z"):
+            path = root / f"cpx-{session_id}{suffix}"
+            if _is_file(path):
+                return path
+    return None
 
 
 def claude_project_key(directory: str) -> str:
@@ -276,14 +313,19 @@ def resolve_transcript_source(
     env: Mapping[str, str] | None = None,
     scan_user_homes: bool = False,
     codex_subscription_home: str | None = None,
+    cli_wrapper: str = "",
 ) -> TranscriptSource | None:
-    """按 runtime 定位转录源；runtime 不明或无 sdk 会话 id 返回 None。
+    """按 runtime 或 cpx 包装定位转录源；runtime 不明或无原生会话 ID 返回 None。
 
-    claude 系空 cwd 抛 ValueError：转录落点按 cwd 编码，"." 默认值只会
-    拼出错误路径的误导性 file-not-found。
+    cpx 捕获不存在时抛 ValueError。原生 Claude 转录落点按 cwd 编码，空 cwd 也抛 ValueError。
     """
     if not native_session_id:
         return None
+    if cli_wrapper == "cpx":
+        capture = _find_cpx_capture(native_session_id, cwd, env)
+        if capture is None:
+            raise ValueError(f"cpx capture file not found for session {native_session_id}")
+        return TranscriptSource("claude-code", "claude-jsonl", capture)
     if runtime in _CLAUDE_RUNTIMES:
         if not cwd:
             raise ValueError("Session has no cwd")
