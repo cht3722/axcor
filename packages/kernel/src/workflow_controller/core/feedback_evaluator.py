@@ -353,8 +353,14 @@ class FeedbackEvaluator:
             ):
                 if event.event_type == EventType.STEP_FINISH:
                     _warn_step_error(event)
+                    # DSH emits STEP_FINISH for every agent step. Its evaluator
+                    # final text arrives later, so only the other runtimes keep
+                    # the historical step-finish termination behavior.
+                    if self._runtime != "dsh":
+                        break
+                elif event.event_type == EventType.ITERATION_END:
                     break
-                if event.event_type == EventType.ASSISTANT_MESSAGE:
+                elif event.event_type == EventType.ASSISTANT_MESSAGE:
                     _assistant_raw_texts(parts, event.data)
         except Exception as e:
             logger.warning("FeedbackEvaluator query error: %s", e)
