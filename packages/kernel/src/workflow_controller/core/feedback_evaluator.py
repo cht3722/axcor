@@ -118,12 +118,18 @@ class FeedbackEvaluator:
         model: str | None = None,
         max_feedback_chars: int = 2000,
         provider_index: int | None = None,
+        runtime: str | None = None,
+        cli_wrapper: str = "",
     ) -> None:
         self._model = model
         self._max_feedback_chars = max_feedback_chars
         self._summaries: dict[str, str] = {}
         self._auth_rotator: AuthRotator | None = None
         self._provider_index = provider_index
+        # The evaluator is a separate driver query, not a normal Session.query.
+        # Preserve the owning session's runtime and DSH launch settings.
+        self._runtime = runtime
+        self._cli_wrapper = cli_wrapper
 
     @staticmethod
     def _token_value(usage: Any, key: str) -> int:
@@ -328,7 +334,10 @@ class FeedbackEvaluator:
             else {}
         )
 
-        driver = create_driver()
+        driver = create_driver(
+            self._runtime,
+            cli_wrapper=self._cli_wrapper,
+        )
         binding = (
             self._auth_rotator.resolve_provider_binding(self._provider_index)
             if self._auth_rotator is not None and self._provider_index is not None
