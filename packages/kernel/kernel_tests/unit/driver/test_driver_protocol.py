@@ -56,4 +56,4 @@ def test_driver_query_permission_mode_signature_matches_base(
 )
 def test_driver_query_events_is_async_generator(driver_type: type[Driver]) -> None:
     """Concrete drivers implement the event stream directly as async generators."""
-    assert isasyncgenfunction(driver_type._query_events)
+    assert isasyncgenfunction(getattr(driver_type, "_query_events"))
