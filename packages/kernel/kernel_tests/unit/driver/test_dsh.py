@@ -19,6 +19,7 @@ import json
 import sys
 from typing import TYPE_CHECKING, Any
 
+import pytest
 import yaml
 
 from workflow_controller.driver.dsh import DshDriver, _HeadlessEventMapper
@@ -149,16 +150,8 @@ async def _collect(
     **query_kwargs: Any,
 ) -> list[Event]:
     """Collect one DSH query."""
-    return [
-        event
-        async for event in driver.query(
-            prompt,
-            session_id=session_id,
-            cwd=str(tmp_path),
-            env=env,
-            **query_kwargs,
-        )
-    ]
+    stream = driver.query(prompt, session_id=session_id, cwd=str(tmp_path), env=env, **query_kwargs)
+    return [event async for event in stream]
 
 
 def test_headless_event_mapping() -> None:
@@ -220,6 +213,15 @@ def test_headless_error_turn_maps_to_error_and_end() -> None:
     assert [event.event_type for event in events] == [EventType.ERROR, EventType.ITERATION_END]
     assert events[0].data["error"] == "failed"
     assert events[1].data["reason"] == "error"
+
+
+def test_headless_turn_end_and_final_report_error_once() -> None:
+    mapper = _HeadlessEventMapper(session_id="wfc-s1", iteration=1, model="m")
+    reason = {"kind": "error", "error": {"message": "failed"}}
+    events = mapper.map_event({"type": "status", "phase": "turn_end", "turn": 2, "reason": reason})
+    events.extend(mapper.map_event({"type": "final", "reason": reason}))
+    assert [event.event_type for event in events] == [EventType.ERROR, EventType.ITERATION_END]
+    assert events[1].data == {"reason": "error", "turn": 2}
 
 
 async def test_headless_normal_run_uses_cli_and_captures_session(tmp_path, monkeypatch) -> None:
@@ -368,7 +370,8 @@ async def test_headless_closed_stdin_preserves_runtime_stderr(tmp_path, monkeypa
     assert "unknown session before stdin" in error
 
 
-async def test_headless_invalid_json_is_protocol_error(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("invalid", ["not-json", "[]", '{"type":"session"}'])
+async def test_headless_invalid_json_is_protocol_error(tmp_path, monkeypatch, invalid) -> None:
     dsh = _fake_dsh(tmp_path)
     _set_dsh_env(monkeypatch, tmp_path / "home", dsh)
     driver = DshDriver()
@@ -376,7 +379,7 @@ async def test_headless_invalid_json_is_protocol_error(tmp_path, monkeypatch) ->
         driver,
         tmp_path,
         env={
-            "FAKE_DSH_INVALID": "not-json",
+            "FAKE_DSH_INVALID": invalid,
             "FAKE_DSH_EVENTS": _write_events(tmp_path, _standard_events()),
         },
     )

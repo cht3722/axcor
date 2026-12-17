@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["DshDriver"]
+
 import asyncio
 import contextlib
 import json
@@ -47,7 +49,7 @@ from workflow_controller.session.events import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator
 
     from workflow_controller.driver.provider_env_builder import ProviderSettings
 
@@ -81,9 +83,8 @@ def _filter_dsh_env(env: dict[str, str]) -> dict[str, str]:
 class _DshProviderEnvBuilder(ProviderEnvBuilder):
     """Map WFC provider settings onto DSH's DeepSeek environment."""
 
-    def apply_provider_settings(
-        self, env: dict[str, str], settings: ProviderSettings
-    ) -> dict[str, str]:
+    @staticmethod
+    def apply_provider_settings(env: dict[str, str], settings: ProviderSettings) -> dict[str, str]:
         """Overlay the selected provider credential, endpoint, and model."""
         if not settings.key:
             return env
@@ -94,7 +95,8 @@ class _DshProviderEnvBuilder(ProviderEnvBuilder):
             env["DEEPSEEK_MODEL"] = model
         return env
 
-    def _select_model(self, model: str, env: dict[str, str], host_env: dict[str, str]) -> str:
+    @staticmethod
+    def _select_model(model: str, env: dict[str, str], host_env: dict[str, str]) -> str:
         """Fall back to the selected DSH provider model."""
         return model or env.get("DEEPSEEK_MODEL", "") or host_env.get("DEEPSEEK_MODEL", "")
 
@@ -168,6 +170,18 @@ class _HeadlessEventMapper:
         """Latest DSH Session id reported by the headless stream."""
         return self._dsh_session_id
 
+    @property
+    def iteration_ended(self) -> bool:
+        """Whether the stream already emitted an iteration end."""
+        return self._iteration_ended
+
+    def map_line(self, line: str) -> list[Event]:
+        """Decode and validate one headless event."""
+        payload = json.loads(line)
+        if not isinstance(payload, dict):
+            raise ValueError("event must be a JSON object")
+        return self.map_event(payload)
+
     def map_event(self, payload: dict[str, Any]) -> list[Event]:
         """Map one headless JSON event to zero or more WFC events."""
         event_type = str(payload.get("type") or "")
@@ -188,6 +202,10 @@ class _HeadlessEventMapper:
         if event_type == "error":
             return self._terminal_error(str(payload.get("message") or "DSH headless error"))
         return []
+
+    def protocol_error(self, error: BaseException) -> list[Event]:
+        """Return terminal WFC events for a malformed headless stream."""
+        return self._terminal_error(f"DSH headless protocol error: {error}")
 
     def _session_event(self, payload: dict[str, Any]) -> list[Event]:
         session_id = str(payload.get("sessionId") or "")
@@ -308,27 +326,7 @@ class _HeadlessEventMapper:
         kind = section.get("kind")
         if not isinstance(kind, str) or not kind:
             raise ValueError("DSH headless protocol error: turn_end requires reason.kind")
-        events: list[Event] = []
-        if kind == "error" and not self._error_emitted:
-            events.append(
-                self._event(
-                    EventType.ERROR,
-                    {
-                        "error": _error_text(section.get("error") or section),
-                        "error_type": "DshHeadlessTurnError",
-                    },
-                )
-            )
-            self._error_emitted = True
-        if not self._iteration_ended:
-            events.append(
-                self._event(
-                    EventType.ITERATION_END,
-                    {"reason": kind, "turn": payload.get("turn")},
-                )
-            )
-            self._iteration_ended = True
-        return events
+        return self._finish_turn(kind, section, turn=payload.get("turn"))
 
     def _final_events(self, payload: dict[str, Any]) -> list[Event]:
         events: list[Event] = []
@@ -351,6 +349,12 @@ class _HeadlessEventMapper:
         kind = str(section.get("kind") or "")
         if not kind:
             raise ValueError("DSH headless protocol error: final reason is missing kind")
+        events.extend(self._finish_turn(kind, section))
+        return events
+
+    def _finish_turn(self, kind: str, section: dict[str, Any], **metadata: Any) -> list[Event]:
+        """A turn_end and its matching final share a single error and end event."""
+        events: list[Event] = []
         if kind == "error" and not self._error_emitted:
             events.append(
                 self._event(
@@ -363,13 +367,14 @@ class _HeadlessEventMapper:
             )
             self._error_emitted = True
         if not self._iteration_ended:
-            events.append(self._event(EventType.ITERATION_END, {"reason": kind}))
+            events.append(
+                self._event(
+                    EventType.ITERATION_END,
+                    {"reason": kind, **metadata},
+                )
+            )
             self._iteration_ended = True
         return events
-
-    def protocol_error(self, error: BaseException) -> list[Event]:
-        """Return terminal WFC events for a malformed headless stream."""
-        return self._terminal_error(f"DSH headless protocol error: {error}")
 
     def _terminal_error(self, message: str) -> list[Event]:
         events: list[Event] = []
@@ -395,6 +400,14 @@ class _HeadlessEventMapper:
         )
 
 
+async def _iter_headless_lines(proc: asyncio.subprocess.Process) -> AsyncIterator[str]:
+    if proc.stdout is None:
+        raise RuntimeError("DSH headless stdout was not created")
+    async for lines in iter_proc_line_batches(proc):
+        for line in lines:
+            yield line
+
+
 class DshDriver(CLIDriverBase):
     """Runs one WFC query through DSH headless JSON mode."""
 
@@ -414,34 +427,21 @@ class DshDriver(CLIDriverBase):
         """Execute one headless run and translate its NDJSON stream."""
         rejected = self._rejected_params(opts)
         if rejected:
-            for event in error_end_events(
-                rejected,
-                session_id=opts.session_id,
-                iteration=opts.iteration,
-                end_reason="rejected_params",
-            ):
+            for event in self._query_error(opts, rejected, "rejected_params"):
                 yield event
             return
         try:
             dsh_home = self._resolve_dsh_home(opts.env)
             dsh_bin = self._resolve_dsh_bin(opts.env)
-            permission_mode = self._resolved_permission_mode(opts)
         except ValueError as exc:
-            for event in error_end_events(
-                str(exc),
-                session_id=opts.session_id,
-                iteration=opts.iteration,
-                end_reason="config_error",
-            ):
+            for event in self._query_error(opts, str(exc), "config_error"):
                 yield event
             return
 
         workspace = str(Path(opts.cwd or os.getcwd()).expanduser().resolve())
         model = opts.model or _DEFAULT_MODEL
         patch_path = self._write_model_patch(
-            dsh_home=dsh_home,
-            provider=_DEFAULT_PROVIDER,
-            model=model,
+            dsh_home=dsh_home, provider=_DEFAULT_PROVIDER, model=model
         )
         try:
             if prompt:
@@ -451,122 +451,137 @@ class DshDriver(CLIDriverBase):
                     event_type=EventType.USER_MESSAGE,
                     data={"content": [{"type": "text", "text": prompt}]},
                 )
-            mapper = _HeadlessEventMapper(
-                session_id=opts.session_id,
-                iteration=opts.iteration,
-                model=model,
-            )
             args = self._build_args(
-                dsh_bin=dsh_bin,
-                profile=_PROFILE,
-                patch_path=patch_path,
-                resume=self._resume,
+                dsh_bin=dsh_bin, profile=_PROFILE, patch_path=patch_path, resume=self._resume
             )
-            proc_env = dict(os.environ)
-            proc_env.update(opts.env or {})
-            proc_env["DSH_HOME"] = dsh_home
-            if permission_mode is not None:
-                proc_env["DSH_PERMISSION_MODE"] = permission_mode
+            proc_env = self._process_env(opts, dsh_home)
             try:
                 proc = await self._spawn_proc(args, env=proc_env, cwd=workspace)
             except OSError as exc:
-                for event in spawn_failure_events(
-                    exc,
-                    args=args,
-                    default_command=dsh_bin,
-                    command_prefix=[],
-                    log_label="DSH headless",
-                    session_id=opts.session_id,
-                    iteration=opts.iteration,
-                    end_reason="internal_error",
-                ):
+                for event in self._spawn_error(opts, args, exc):
                     yield event
                 return
-
-            self._proc = proc
-            self._arm_cleanup(proc)
-            stderr_tail: deque[str] = deque(maxlen=40)
-
-            def _collect_stderr(line: str) -> None:
-                stderr_tail.append(line)
-                logger.info("DSH headless stderr: %s", line)
-
-            stderr_task = asyncio.create_task(drain_proc_stderr(proc, _collect_stderr))
-            ended = False
-            protocol_failed = False
-            stdin_error: OSError | None = None
-            try:
-                if proc.stdin is None:
-                    raise RuntimeError("DSH headless stdin was not created")
-                try:
-                    proc.stdin.write(prompt.encode("utf-8"))
-                    await proc.stdin.drain()
-                    proc.stdin.close()
-                except (BrokenPipeError, ConnectionResetError) as exc:
-                    stdin_error = exc
-                    logger.warning("DSH headless stdin closed before prompt write: %s", exc)
-                    kill_proc_group(proc)
-                if proc.stdout is None:
-                    raise RuntimeError("DSH headless stdout was not created")
-                async for lines in iter_proc_line_batches(proc):
-                    for line in lines:
-                        try:
-                            payload = json.loads(line)
-                            if not isinstance(payload, dict):
-                                raise ValueError("event must be a JSON object")
-                            mapped = mapper.map_event(payload)
-                        except (json.JSONDecodeError, ValueError) as exc:
-                            mapped = mapper.protocol_error(exc)
-                            protocol_failed = True
-                        for event in mapped:
-                            if event.event_type == EventType.ITERATION_END:
-                                ended = True
-                            yield event
-                        if protocol_failed:
-                            kill_proc_group(proc)
-                            break
-                    if protocol_failed:
-                        break
-                returncode = await proc.wait()
-            finally:
-                with contextlib.suppress(Exception):
-                    await stderr_task
-                if proc.returncode is None:
-                    kill_proc_group(proc)
-                    await proc.wait()
-                self._disarm_cleanup()
-                self._proc = None
-
-            if self._stop_event.is_set():
-                if not ended:
-                    yield Event.create(
-                        session_id=opts.session_id,
-                        iteration=opts.iteration,
-                        event_type=EventType.ITERATION_END,
-                        data={"reason": "stopped"},
-                    )
-                return
-            if not ended:
-                detail_parts: list[str] = []
-                if stdin_error is not None:
-                    detail_parts.append(
-                        f"failed to write prompt to DSH headless stdin: {stdin_error}"
-                    )
-                if stderr_tail:
-                    detail_parts.append("\n".join(stderr_tail))
-                if returncode == 0:
-                    detail_parts.append("DSH headless exited without a final event")
-                detail = "\n".join(detail_parts)
-                for event in error_end_events(
-                    detail or f"DSH headless exited with code {returncode}",
-                    session_id=opts.session_id,
-                    iteration=opts.iteration,
-                    end_reason="internal_error",
-                ):
+            stream = self._process_events(proc, prompt, opts, model)
+            async with contextlib.aclosing(stream):
+                async for event in stream:
                     yield event
         finally:
             with contextlib.suppress(OSError):
                 Path(patch_path).unlink()
+
+    def _query_error(self, opts: QueryOptions, message: str, reason: str) -> list[Event]:
+        return error_end_events(
+            message, session_id=opts.session_id, iteration=opts.iteration, end_reason=reason
+        )
+
+    def _process_env(self, opts: QueryOptions, dsh_home: str) -> dict[str, str]:
+        proc_env = {**os.environ, **(opts.env or {}), "DSH_HOME": dsh_home}
+        permission_mode = self._resolved_permission_mode(opts)
+        if permission_mode is not None:
+            proc_env["DSH_PERMISSION_MODE"] = permission_mode
+        return proc_env
+
+    def _spawn_error(self, opts: QueryOptions, args: list[str], exc: OSError) -> list[Event]:
+        return spawn_failure_events(
+            exc,
+            args=args,
+            default_command=args[0],
+            command_prefix=[],
+            log_label="DSH headless",
+            session_id=opts.session_id,
+            iteration=opts.iteration,
+            end_reason="internal_error",
+        )
+
+    async def _process_events(
+        self, proc: asyncio.subprocess.Process, prompt: str, opts: QueryOptions, model: str
+    ) -> AsyncGenerator[Event, None]:
+        mapper = _HeadlessEventMapper(
+            session_id=opts.session_id,
+            iteration=opts.iteration,
+            model=model,
+        )
+        self._proc = proc
+        self._arm_cleanup(proc)
+        stderr_tail: deque[str] = deque(maxlen=40)
+
+        def _collect_stderr(line: str) -> None:
+            stderr_tail.append(line)
+            logger.info("DSH headless stderr: %s", line)
+
+        stderr_task = asyncio.create_task(drain_proc_stderr(proc, _collect_stderr))
+        try:
+            stdin_error = await self._write_prompt(proc, prompt)
+            async for event in self._read_events(proc, mapper):
+                yield event
+            returncode = await proc.wait()
+        finally:
+            if proc.returncode is None:
+                kill_proc_group(proc)
+                await proc.wait()
+            with contextlib.suppress(Exception):
+                await stderr_task
+            self._disarm_cleanup()
+            self._proc = None
+
+        if not mapper.iteration_ended:
+            for event in self._missing_end_events(opts, stdin_error, stderr_tail, returncode):
+                yield event
+
+    async def _write_prompt(self, proc: asyncio.subprocess.Process, prompt: str) -> OSError | None:
+        if proc.stdin is None:
+            raise RuntimeError("DSH headless stdin was not created")
+        try:
+            proc.stdin.write(prompt.encode("utf-8"))
+            await proc.stdin.drain()
+            proc.stdin.close()
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            logger.warning("DSH headless stdin closed before prompt write: %s", exc)
+            kill_proc_group(proc)
+            return exc
+        return None
+
+    async def _read_events(
+        self, proc: asyncio.subprocess.Process, mapper: _HeadlessEventMapper
+    ) -> AsyncIterator[Event]:
+        async for line in _iter_headless_lines(proc):
+            try:
+                mapped = mapper.map_line(line)
+            except ValueError as exc:
+                for event in mapper.protocol_error(exc):
+                    yield event
+                kill_proc_group(proc)
+                return
+            for event in mapped:
+                yield event
+
+    def _missing_end_events(
+        self,
+        opts: QueryOptions,
+        stdin_error: OSError | None,
+        stderr_tail: deque[str],
+        returncode: int,
+    ) -> list[Event]:
+        if self._stop_event.is_set():
+            return [
+                Event.create(
+                    session_id=opts.session_id,
+                    iteration=opts.iteration,
+                    event_type=EventType.ITERATION_END,
+                    data={"reason": "stopped"},
+                )
+            ]
+        detail_parts: list[str] = []
+        if stdin_error is not None:
+            detail_parts.append(f"failed to write prompt to DSH headless stdin: {stdin_error}")
+        if stderr_tail:
+            detail_parts.append("\n".join(stderr_tail))
+        if returncode == 0:
+            detail_parts.append("DSH headless exited without a final event")
+        detail = "\n".join(detail_parts)
+        return self._query_error(
+            opts, detail or f"DSH headless exited with code {returncode}", "internal_error"
+        )
 
     def _rejected_params(self, opts: QueryOptions) -> str:
         """Return one actionable error for WFC parameters headless cannot honor."""
@@ -656,6 +671,3 @@ class DshDriver(CLIDriverBase):
             args.extend(["--session-id", resume])
         args.append("-")
         return args
-
-
-__all__ = ["DshDriver"]
