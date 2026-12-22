@@ -1062,13 +1062,25 @@ async def test_dsh_incomplete_snapshots_and_recovery(tmp_path: Path, monkeypatch
     )
     folder = tmp_path / ".dsh/sessions/--demo~0020~D83D~DE80--/native"
     folder.mkdir(parents=True)
-    body = _dsh_log("native", ("sandbox/mode", {"mode": "default"}))
+    event = ("sandbox/mode", {"mode": "default"})
+    body = _dsh_log("native", event)
+    pair = _dsh_log("native", event, event)
+    invalid_logs = [
+        _dsh_log("native").removesuffix(b"\n"),
+        body.removesuffix(b"\n"),
+        body.replace(b'"seq": 0', b'"seq": 1'),
+        pair.replace(b'"seq": 1', b'"seq": 2'),
+        pair.replace(b'"seq": 1', b'"seq": 0'),
+        pair.replace(b'"seq": 1', b'"seq": true'),
+    ]
     for name, content in [
         ("jsonl", None),
         ("jsonl", b""),
         ("jsonl", _dsh_log("wrong")),
         ("jsonl", _dsh_log("native", cwd="/other")),
         ("jsonl", body + b'{"type":'),
+        *(("jsonl", log) for log in invalid_logs),
+        *(("jsonl.zstd", zstd.compress(log)) for log in invalid_logs),
         ("jsonl.zstd", b"invalid"),
         ("jsonl.zstd", zstd.compress(body) + zstd.compress(b"\n")[:5]),
     ]:
@@ -1091,7 +1103,7 @@ async def test_dsh_incomplete_snapshots_and_recovery(tmp_path: Path, monkeypatch
         line = read(stream)
         if b'"type": "session"' in line:
             with path.open("ab") as writer:
-                writer.write(zstd.compress(body.splitlines(keepends=True)[1]))
+                writer.write(zstd.compress(pair[len(body) :]))
         return line
 
     with monkeypatch.context() as patch:

@@ -529,7 +529,8 @@ class RunRecord:
   导出按 Driver 合并环境后的 DSH_HOME、WFC_DSH_HOME 定位，缺省仅为历史日志
   使用有效 HOME/.dsh。Driver 仍要求显式配置。Claude 跨用户扫描开关不扩大 DSH 权限。
   仅打开 SDK 编码工作区内指定 ID 的固定文件，拒绝链接，复核 v4 头与 cwd。
-  逐行校验并保留原字节，多帧解压需读到完整帧尾。缺失、损坏或读取时变化的主日志
+  日志头与事件均须以换行符结束，事件序号须为从 0 开始连续递增的整数，拒绝布尔值。
+  逐行保留原字节，多帧解压需读到完整帧尾。缺失、损坏或读取时变化的主日志
   置 location=null 并列入 missing，重导时重新检查。取消及写盘失败沿用暂存清理与原子发布。
   原生子代理只跟随父日志 `subagent/catalog` 引用并核对 origin 和 parentSession，
   保留 descriptor，按已有 subagents/ 附属单元尽力导出，不推断图节点间的血缘。

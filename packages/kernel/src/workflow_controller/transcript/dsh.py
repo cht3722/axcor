@@ -105,6 +105,8 @@ def _copy_log(path: Path, target: Path, cwd: str, parent: str | None) -> list[st
                 return None
             stream = stack.enter_context(zstd.ZstdFile(raw)) if path.suffix == ".zstd" else raw
             line = stream.readline()
+            if not line.endswith(b"\n"):
+                return None
             header = json.loads(line.decode("utf-8"))
             if (
                 not isinstance(header, dict)
@@ -122,6 +124,7 @@ def _copy_log(path: Path, target: Path, cwd: str, parent: str | None) -> list[st
         except (OSError, ValueError, EOFError, zstd.ZstdError, RecursionError):
             return None
         output.write(line)
+        expected_seq = 0
         while True:
             try:
                 line = stream.readline()
@@ -129,6 +132,8 @@ def _copy_log(path: Path, target: Path, cwd: str, parent: str | None) -> list[st
                     return None
                 if not line:
                     break
+                if not line.endswith(b"\n"):
+                    return None
                 event = json.loads(line.decode("utf-8"))
             except (OSError, ValueError, EOFError, zstd.ZstdError, RecursionError):
                 return None
@@ -136,7 +141,8 @@ def _copy_log(path: Path, target: Path, cwd: str, parent: str | None) -> list[st
                 not isinstance(event, dict)
                 or not isinstance(event.get("type"), str)
                 or event["type"] == "session"
-                or not isinstance(event.get("seq"), int)
+                or type(event.get("seq")) is not int
+                or event["seq"] != expected_seq
                 or not isinstance(event.get("time"), (int, float))
             ):
                 return None
@@ -147,6 +153,7 @@ def _copy_log(path: Path, target: Path, cwd: str, parent: str | None) -> list[st
             ):
                 children.append(child)
             output.write(line)
+            expected_seq += 1
         after = os.fstat(raw.fileno())
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             return None
