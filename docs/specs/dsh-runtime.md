@@ -194,7 +194,7 @@ DSH 与 OpenCode 共用子代理元数据写入函数，正文按各自格式写
    `validateWithBundleSchema(bundleDir, manifest)`，结果为 `ok: true`。
 3. 对 `sessions/session-retry.native` 调用 `src/lib/run/bundle-payload.ts` 的
    `resolveSessionPayload(unitDir, "session-retry")`，返回 `claude-jsonl`。
-   `src/lib/run/import-service.ts` 把该类型交给导入管线。
+   `src/lib/run/import-service.ts` 把该类型交给导入流程。
    `src/lib/ingest/adapters/registry.ts` 使用的 `dsh-detect.ts` 对
    `session-retry.jsonl` 返回 false。强制调用 `dsh-bridge/native/source.ts`
    的 `readSession(path, "session-retry")` 也只得到 0 条交互。
