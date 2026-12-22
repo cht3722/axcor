@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 _INVALID_VALIDATION_RETRY_SECONDS: float = 60.0
 _PROBE_KIND_TTL_SECONDS: float = 300.0
 _MAX_PROVIDER_SAVE_TOKENS = 128
-_WORKER_PROBE_TIMEOUT_S = 45
+_WORKER_PROBE_TIMEOUT_S = 3 * 60
 _THINKING_PREFERENCES: dict[str, tuple[str, ...]] = {
     "enabled": ("enabled", "adaptive", "omitted", "disabled"),
     "adaptive": ("adaptive", "omitted", "enabled", "disabled"),
@@ -118,7 +118,7 @@ def _reviewer_http_status_error(status: int) -> str:
 
 def _normalize_reviewer_probe_error(raw_error: str) -> str:
     """Normalize raw reviewer HTTP probe errors into stable diagnostic messages."""
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         ANTHROPIC_MESSAGES_FORMAT_ERROR,
     )
 
@@ -206,7 +206,7 @@ async def _run_worker_probe(
         [AuthProvider, str, dict[str, Any], SubscriptionBinding | None], Awaitable[None]
     ],
 ) -> ProviderValidation:
-    """Run one bounded worker probe (45s cap) and summarize it as a validation."""
+    """Run one bounded worker probe (3-minute cap) and summarize it as a validation."""
     # driver/error/saw_success 经 dict 传出：超时取消协程后宿主仍能拿到
     # 已创建的 driver 做清理、保留取消前已记录的成功信号
     state: dict[str, Any] = {"driver": None, "error": "", "saw_success": False}
@@ -225,7 +225,7 @@ async def _run_worker_probe(
                     consume(provider, tmp, state, binding), timeout=_WORKER_PROBE_TIMEOUT_S
                 )
     except TimeoutError:
-        state["error"] = "worker validation timed out after 45s"
+        state["error"] = f"worker validation timed out after {_WORKER_PROBE_TIMEOUT_S}s"
     except Exception as exc:
         state["error"] = _sanitize_probe_error(str(exc), provider.key)
     finally:
@@ -301,7 +301,7 @@ async def _probe_reviewer_mode_http(
     mode: str,
 ) -> str:
     """Probe one reviewer thinking mode via AnthropicHttpClient."""
-    from workflow_controller.driver.anthropic_http import AnthropicHttpClient
+    from workflow_controller.driver.claude.anthropic_http import AnthropicHttpClient
 
     try:
         result = await AnthropicHttpClient(timeout=45).request(
@@ -329,7 +329,7 @@ async def _run_reviewer_probe(
     probe_mode: Callable[[AuthProvider, dict[str, str], str, str], Awaitable[str]],
 ) -> ProviderValidation:
     """Probe every reviewer thinking mode and summarize the supported set."""
-    from workflow_controller.driver.anthropic_http import (
+    from workflow_controller.driver.claude.anthropic_http import (
         ANTHROPIC_MESSAGES_FORMAT_ERROR,
     )
 
@@ -539,7 +539,7 @@ def _catalog_invalid_payload(
     catalog_status: str,
 ) -> dict[str, Any]:
     """Build the candidate result when the Codex catalog preflight fails."""
-    from workflow_controller.driver.codex_catalog import (
+    from workflow_controller.driver.codex.catalog import (
         INVALID_MODEL_CATALOG_ERROR,
         MODEL_CATALOG_ERROR,
     )
@@ -779,7 +779,7 @@ async def _resolve_codex_catalog_entry(
     provided_path: str,
 ) -> tuple[str, str | None, str | None]:
     """to_thread 解析 Codex model catalog，返回 (status, 解析路径, preset 名)。"""
-    from workflow_controller.driver.codex_catalog import resolve_codex_catalog
+    from workflow_controller.driver.codex.catalog import resolve_codex_catalog
 
     resolution = await asyncio.to_thread(
         resolve_codex_catalog,
